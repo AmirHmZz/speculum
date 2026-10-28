@@ -96,16 +96,6 @@ export interface ClientConfig {
   public_base_url: string
   registries: Record<Registry, { enabled: boolean; auth_required: boolean }>
 }
-export type PersonalTotals = Omit<Totals, 'versions' | 'files' | 'stored_bytes'>
-export interface PersonalSummary {
-  total: PersonalTotals
-  registries: Record<Registry, PersonalTotals>
-}
-export interface PersonalPackage extends Omit<PersonalTotals, 'packages'> {
-  id: string
-  name: string
-  registry: Registry
-}
 const csrf = { admin: '', user: '' }
 export function setCsrf(value: string, role: DashboardRole = 'admin') {
   csrf[role] = value

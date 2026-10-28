@@ -1,15 +1,24 @@
 import { ArrowDownToLine, ArrowRight, HardDrive, Package, ShieldCheck, Zap } from 'lucide-react'
-import { labels, registries, registryIcon, registryDescription, type Settings, type Summary } from '../api'
+import { labels, registries, registryIcon, registryDescription, type ClientConfig, type DashboardRole, type ProxyConfig, type Registry, type Summary } from '../api'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card'
 import { Button } from '../components/ui/button'
 import { ErrorMessage, Loading, Stat, useData } from '../common'
 import { bytes, number } from '../lib/utils'
 import { useState } from 'react'
 import { ClientConfiguration } from '../components/client-configuration'
-export function Overview({ onPackages }: { onPackages: () => void }) {
+interface OverviewConfig extends Omit<ClientConfig, 'registries'> {
+  registries: Record<Registry, ClientConfig['registries'][Registry] & { proxy?: ProxyConfig | null }>
+}
+export function Overview({ onPackages, role = 'admin', username }: {
+  onPackages: () => void
+  role?: DashboardRole
+  username?: string
+}) {
   const [revision, setRevision] = useState(0)
-  const summary = useData<Summary>('/summary', revision)
-  const settings = useData<Settings>('/settings')
+  const summary = useData<Summary>('/summary', revision, role)
+  const settings = useData<OverviewConfig>(
+    role === 'admin' ? '/settings' : '/config', revision, role,
+  )
   if (summary.loading && !summary.data) return <Loading />
   if (!summary.data) return <ErrorMessage message={summary.error} />
   const { total } = summary.data
@@ -97,7 +106,7 @@ export function Overview({ onPackages }: { onPackages: () => void }) {
                     <ShieldCheck size={13} />
                     {config?.auth_required ? 'Authentication required' : 'Public access'}
                   </span>
-                  <span>{config?.proxy ? 'Proxy' : 'Direct'}</span>
+                  {role === 'admin' && <span>{config?.proxy ? 'Proxy' : 'Direct'}</span>}
                 </div>
               </CardContent>
             </Card>
@@ -135,7 +144,7 @@ export function Overview({ onPackages }: { onPackages: () => void }) {
           <ArrowRight />
         </Button>
       </div>
-      <ClientConfiguration config={settings.data} />
+      <ClientConfiguration config={settings.data} username={username} />
     </>
   )
 }

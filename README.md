@@ -164,9 +164,12 @@ Both dashboard roles sign in at `/login` using one form. Speculum detects the
 account role and redirects administrators to `/admin` and mirror users to
 `/account`, including when a password change is required.
 
-The user dashboard exposes only the signed-in user's token management and usage.
-Its `/api/user/` APIs provide login/session/logout, password changes, tokens,
-summary, paginated package activity, and public client configuration. Admin
+Both dashboards show the same global overview, package inventory, storage, and
+lifetime traffic statistics, including package versions and cached file details.
+Users can browse this shared data while managing only their own tokens and account.
+The `/api/user/` APIs provide login/session/logout, password changes, tokens,
+global summary, paginated packages, package details, and public client configuration.
+Cache clearing and package, version, or artifact deletion remain admin-only. Admin
 sessions and user sessions are separate; users cannot access `/api/admin/`.
 The Tokens table shows when each token last authenticated a mirror request,
 including metadata and HEAD requests. Unused tokens show **Never**. Invalid
@@ -421,9 +424,9 @@ HTTPS. All public URLs come from the explicit setting rather than forwarded head
 
 Personal lifetime statistics count artifact requests made with valid tokens,
 including on public registries. Anonymous or invalid credentials on public
-registries contribute only to global totals. Personal views show requests, cache
-hits/misses, upstream downloads, failures, traffic, and package activity without
-shared cache storage or other users' usage. Cache deletion and token revocation
+registries contribute only to global totals. Per-user accounting remains stored
+internally; dashboard views and summary/package APIs show global usage and shared
+cache storage to every signed-in account. Cache deletion and token revocation
 preserve history. Upstream downloads and bytes belong to the requesting user who
 performs the fetch; waiting users are counted only for their own requests and
 delivered bytes. Deleting a user preserves global traffic totals.

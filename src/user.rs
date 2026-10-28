@@ -1,13 +1,12 @@
 use crate::{
     App,
-    admin::{PackageQuery, TokenInput},
+    admin::TokenInput,
     auth::{self, DashboardSession},
     error::{Error, Result},
-    stats,
 };
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
 };
 use serde_json::{Value, json};
@@ -57,49 +56,6 @@ pub async fn delete_token(
         return Err(Error::not_found());
     }
     Ok(StatusCode::NO_CONTENT)
-}
-pub async fn summary(
-    State(app): State<Arc<App>>,
-    Extension(session): Extension<DashboardSession>,
-) -> Result<Json<Value>> {
-    Ok(Json(
-        stats::summary(&app, session.user_id.as_deref().unwrap()).await?,
-    ))
-}
-pub async fn packages(
-    State(app): State<Arc<App>>,
-    Extension(session): Extension<DashboardSession>,
-    Query(query): Query<PackageQuery>,
-) -> Result<Json<Value>> {
-    let page = query.page.unwrap_or(1).max(1);
-    let limit = query.page_size.unwrap_or(25).clamp(1, 100);
-    let registry = query.registry.filter(|v| !v.is_empty());
-    let search = format!("%{}%", query.q.unwrap_or_default());
-    let filter = " WHERE s.user_id=? AND (? IS NULL OR p.registry=?) AND p.name LIKE ?";
-    let count: i64 = sqlx::query_scalar(&format!(
-        "SELECT COUNT(*) FROM user_package_stats s JOIN packages p ON p.id=s.package_id{filter}"
-    ))
-    .bind(&session.user_id)
-    .bind(&registry)
-    .bind(&registry)
-    .bind(&search)
-    .fetch_one(&app.db)
-    .await?;
-    let rows = sqlx::query(&format!(
-        "{}{filter} ORDER BY p.name,p.registry LIMIT ? OFFSET ?",
-        stats::USER_SELECT
-    ))
-    .bind(session.user_id)
-    .bind(&registry)
-    .bind(&registry)
-    .bind(search)
-    .bind(i64::from(limit))
-    .bind(i64::from(page - 1) * i64::from(limit))
-    .fetch_all(&app.db)
-    .await?;
-    Ok(Json(
-        json!({"items":rows.iter().map(stats::package_json).collect::<Vec<_>>(),"total":count,"page":page,"page_size":limit}),
-    ))
 }
 pub async fn config(State(app): State<Arc<App>>) -> Json<Value> {
     let settings = app.snapshot().await.settings;

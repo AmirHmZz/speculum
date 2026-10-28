@@ -1,40 +1,26 @@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './components/ui/table'
 import { useEffect, useState, type FormEvent } from 'react'
 import {
-  ChevronLeft,
   ChevronRight,
   KeyRound,
   LayoutDashboard,
   LogOut,
   Moon,
   Plus,
-  Search,
   Sun,
   Trash2,
   UserRound,
-  ArrowDownToLine,
-  Zap,
   Package,
-  Activity,
 } from 'lucide-react'
 import {
   userApi,
   post,
   setCsrf,
-  labels,
-  registries,
-  registryIcon,
-  registryDescription,
   type DashboardSession,
-  type PersonalSummary,
-  type PersonalPackage,
-  type ClientConfig,
   type UserToken,
 } from './api'
 import { Login, PasswordForm, PasswordGate } from './auth-ui'
 import { BrandIcon } from './components/brand-icon'
-import { ClientConfiguration } from './components/client-configuration'
-import { RegistrySelect } from './components/registry-select'
 import { Button } from './components/ui/button'
 import { Input } from './components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from './components/ui/card'
@@ -45,15 +31,17 @@ import {
   ErrorMessage,
   Field,
   Loading,
-  Stat,
   useConfirm,
   useData,
 } from './common'
-import { bytes, date, number } from './lib/utils'
+import { date } from './lib/utils'
+import { Overview } from './pages/Overview'
+import { Packages } from './pages/Packages'
 
-type View = 'overview' | 'tokens' | 'account'
+type View = 'overview' | 'packages' | 'tokens' | 'account'
 const pages = {
   overview: { label: 'Overview', icon: LayoutDashboard },
+  packages: { label: 'Packages', icon: Package },
   tokens: { label: 'Tokens', icon: KeyRound },
   account: { label: 'Account', icon: UserRound },
 }
@@ -104,7 +92,7 @@ export function UserApp() {
               speculum
             </span>
           </a>
-          <div className="nav-label">YOUR WORKSPACE</div>
+          <div className="nav-label">WORKSPACE</div>
           <nav>
             {(Object.keys(pages) as View[]).map((key) => {
               const Icon = pages[key].icon
@@ -142,7 +130,7 @@ export function UserApp() {
         <main className="main">
           <header className="topbar">
             <span>
-              Your workspace <ChevronRight size={13} />
+              Workspace <ChevronRight size={13} />
               <strong>{pages[view].label}</strong>
             </span>
             <div className="topbar-actions">
@@ -158,7 +146,8 @@ export function UserApp() {
           </header>
           <div className="content">
             <ErrorMessage message={error} />
-            {view === 'overview' && <UserOverview username={session.username} />}
+            {view === 'overview' && <Overview role="user" username={session.username} onPackages={() => setView('packages')} />}
+            {view === 'packages' && <Packages role="user" />}
             {view === 'tokens' && <UserTokens />}
             {view === 'account' && (
               <>
@@ -185,231 +174,6 @@ export function UserApp() {
         </main>
       </div>
     </ConfirmProvider>
-  )
-}
-function UserOverview({ username }: { username: string }) {
-  const [revision, setRevision] = useState(0)
-  const summary = useData<PersonalSummary>('/summary', revision, 'user')
-  const config = useData<ClientConfig>('/config', revision, 'user')
-  if (!summary.data) return summary.loading ? <Loading /> : <ErrorMessage message={summary.error} />
-  const total = summary.data.total
-  return (
-    <div className="user-overview">
-      <div className="page-heading">
-        <div>
-          <h1>Overview</h1>
-          <p>Your lifetime usage across all your package tokens.</p>
-        </div>
-        <Button variant="outline" onClick={() => setRevision(revision + 1)}>
-          Refresh
-        </Button>
-      </div>
-      <ErrorMessage message={summary.error || config.error} />
-      <div className="stats-grid">
-        <Stat
-          label="Download requests"
-          value={number(total.requests)}
-          detail={`${number(total.hits)} served from cache`}
-          icon={<ArrowDownToLine size={16} />}
-        />
-        <Stat
-          label="Cache hit rate"
-          value={total.requests ? `${Math.round((total.hits / total.requests) * 100)}%` : '—'}
-          detail="For your artifact requests"
-          icon={<Zap size={16} />}
-        />
-        <Stat
-          label="Client traffic"
-          value={bytes(total.client_bytes)}
-          detail="File bytes served to your clients"
-          icon={<Activity size={16} />}
-        />
-        <Stat
-          label="Packages requested"
-          value={number(total.packages)}
-          detail="Across all registries and distribution mirrors"
-          icon={<Package size={16} />}
-        />
-      </div>
-      <div className="section-heading">
-        <h2>Registries</h2>
-      </div>
-      <div className="registry-grid">
-        {registries.map((kind) => {
-          const stats = summary.data!.registries[kind]
-          return (
-            <Card key={kind} className="user-registry-card">
-              <CardHeader className="user-registry-header">
-                <div className="registry-heading">
-                  <span className={`registry-logo ${kind}`}>
-                    {registryIcon(kind)}
-                  </span>
-                  <div>
-                    <CardTitle>{labels[kind]}</CardTitle>
-                    <CardDescription>
-                      {registryDescription(kind)}
-                    </CardDescription>
-                  </div>
-                  <span
-                    className={`badge ${config.data?.registries[kind].enabled === false ? 'muted-badge' : 'green'}`}
-                  >
-                    {config.data?.registries[kind].enabled === false ? 'Disabled' : 'Enabled'}
-                  </span>
-                </div>
-              </CardHeader>
-              <CardContent className="user-registry-content">
-                <div className="registry-metrics">
-                  <div>
-                    <strong>{number(stats.requests)}</strong>
-                    <span>requests</span>
-                  </div>
-                  <div>
-                    <strong>{number(stats.hits)}</strong>
-                    <span>cache hits</span>
-                  </div>
-                  <div>
-                    <strong>{bytes(stats.client_bytes)}</strong>
-                    <span>traffic</span>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-          )
-        })}
-      </div>
-      <Card className="traffic-card">
-        <CardHeader>
-          <CardTitle>Traffic & reliability</CardTitle>
-          <CardDescription>Anonymous requests are not attributed to your account.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <div className="traffic-grid">
-            {[
-              ['Upstream downloads', number(total.upstream_downloads)],
-              ['Upstream traffic', bytes(total.upstream_bytes)],
-              ['Cache misses', number(total.misses)],
-              ['Failed downloads', number(total.failures)],
-              ['Last access', date(total.last_access)],
-            ].map(([label, value]) => (
-              <div key={label}>
-                <span>{label}</span>
-                <strong>{value}</strong>
-              </div>
-            ))}
-          </div>
-        </CardContent>
-      </Card>
-      <div className="section-heading">
-        <h2>Package activity</h2>
-      </div>
-      <UserPackages revision={revision} />
-      <div className="section-heading connect-heading">
-        <h2>Connect your projects</h2>
-      </div>
-      <ClientConfiguration config={config.data} username={username} />
-    </div>
-  )
-}
-function UserPackages({ revision }: { revision: number }) {
-  const [search, setSearch] = useState('')
-  const [registry, setRegistry] = useState('')
-  const [page, setPage] = useState(1)
-  const data = useData<{ items: PersonalPackage[]; total: number; page_size: number }>(
-    `/packages?${new URLSearchParams({ q: search, registry, page: String(page) })}`,
-    revision,
-    'user',
-  )
-  return (
-    <>
-      <ErrorMessage message={data.error} />
-      <Card>
-        <div className="table-toolbar">
-          <div className="search">
-            <Search size={16} />
-            <Input
-              aria-label="Search packages"
-              placeholder="Search your packages…"
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value)
-                setPage(1)
-              }}
-            />
-          </div>
-          <RegistrySelect
-            value={registry}
-            onValueChange={(value) => {
-              setRegistry(value)
-              setPage(1)
-            }}
-          />
-        </div>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Package</TableHead>
-              <TableHead>Registry</TableHead>
-              <TableHead>Requests</TableHead>
-              <TableHead>Hits / misses</TableHead>
-              <TableHead>Failures</TableHead>
-              <TableHead>Client traffic</TableHead>
-              <TableHead>Upstream traffic</TableHead>
-              <TableHead>Last access</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {data.data?.items.map((item) => (
-              <TableRow key={item.id}>
-                <TableCell>{item.name}</TableCell>
-                <TableCell>
-                  <span className={`registry-tag ${item.registry}`}>{item.registry}</span>
-                </TableCell>
-                <TableCell>{number(item.requests)}</TableCell>
-                <TableCell>
-                  {number(item.hits)} / {number(item.misses)}
-                </TableCell>
-                <TableCell>{number(item.failures)}</TableCell>
-                <TableCell>{bytes(item.client_bytes)}</TableCell>
-                <TableCell>{bytes(item.upstream_bytes)}</TableCell>
-                <TableCell className="muted text-xs">{date(item.last_access)}</TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-        {data.loading && !data.data && <Loading />}
-        {data.data?.items.length === 0 && (
-          <div className="empty">
-            <Package size={30} />
-            <h3>No activity yet</h3>
-            <p>Use one of your tokens to download a package.</p>
-          </div>
-        )}
-        <div className="table-footer">
-          <span>{number(data.data?.total || 0)} packages requested</span>
-          <div>
-            <Button
-              variant="outline"
-              size="icon"
-              aria-label="Previous page"
-              disabled={page === 1}
-              onClick={() => setPage(page - 1)}
-            >
-              <ChevronLeft />
-            </Button>
-            <span>Page {page}</span>
-            <Button
-              variant="outline"
-              size="icon"
-              aria-label="Next page"
-              disabled={!data.data || page * data.data.page_size >= data.data.total}
-              onClick={() => setPage(page + 1)}
-            >
-              <ChevronRight />
-            </Button>
-          </div>
-        </div>
-      </Card>
-    </>
   )
 }
 function UserTokens() {

@@ -50,8 +50,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/password", axum::routing::put(auth::user_password))
         .route("/tokens", get(user::tokens).post(user::create_token))
         .route("/tokens/{id}", delete(user::delete_token))
-        .route("/summary", get(user::summary))
-        .route("/packages", get(user::packages))
+        .route("/summary", get(admin::summary))
+        .route("/packages", get(admin::packages))
+        .route("/packages/{id}", get(admin::package))
         .route("/config", get(user::config))
         .route_layer(middleware::from_fn_with_state(
             app.clone(),

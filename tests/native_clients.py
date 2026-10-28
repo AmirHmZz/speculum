@@ -299,9 +299,8 @@ def main():
             summary, _ = call(base, "/api/admin/summary", cookie=cookie)
             assert summary["total"]["packages"] == 6, summary
             assert summary["total"]["hits"] >= 6, summary
-            personal, _ = call(base, "/api/user/summary", cookie=user_cookie)
-            assert personal["total"]["requests"] == summary["total"]["requests"], personal
-            assert personal["total"]["packages"] == 6, personal
+            shared, _ = call(base, "/api/user/summary", cookie=user_cookie)
+            assert shared == summary, shared
             token_list, _ = call(base, "/api/user/tokens", cookie=user_cookie)
             assert isinstance(token_list[0]["last_used_at"], int)
             print(f"PASS: on-demand caching, dependencies, scopes, authenticated Cargo, offline installs; {initial} upstream files", flush=True)

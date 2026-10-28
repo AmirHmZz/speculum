@@ -101,10 +101,17 @@ if (process.env.SPECULUM_TEST_PHASE === "restart") {
   await request("/api/admin/settings", "GET", undefined, user, 401);
   await request("/api/user/session", "GET", undefined, admin, 401);
   const summary = await request("/api/user/summary", "GET", undefined, user);
+  const globalSummary = await request("/api/admin/summary", "GET", undefined, admin);
   assert(
-    summary.body.total.requests === 0 &&
-      summary.body.total.stored_bytes === undefined,
-    "Personal summary is incorrect",
+    JSON.stringify(summary.body) === JSON.stringify(globalSummary.body) &&
+      summary.body.total.stored_bytes === 0,
+    "User and admin summaries differ",
+  );
+  const packages = await request("/api/user/packages", "GET", undefined, user);
+  const globalPackages = await request("/api/admin/packages", "GET", undefined, admin);
+  assert(
+    JSON.stringify(packages.body) === JSON.stringify(globalPackages.body),
+    "User and admin package inventories differ",
   );
   const config = await request("/api/user/config", "GET", undefined, user);
   assert(

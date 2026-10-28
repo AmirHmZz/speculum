@@ -8,14 +8,14 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useState } from 'react'
-import { api, labels, registries, isDistro, type Artifact, type Package } from '../api'
+import { api, labels, registries, isDistro, type Artifact, type DashboardRole, type Package } from '../api'
 import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
 import { RegistrySelect } from '../components/registry-select'
 import { ErrorMessage, Loading, Stat, useConfirm, useData } from '../common'
 import { bytes, date, number } from '../lib/utils'
-export function Packages() {
+export function Packages({ role = 'admin' }: { role?: DashboardRole }) {
   const [search, setSearch] = useState('')
   const [registry, setRegistry] = useState('')
   const [page, setPage] = useState(1)
@@ -24,12 +24,14 @@ export function Packages() {
   const data = useData<{ items: Package[]; total: number; page_size: number }>(
     `/packages?${new URLSearchParams({ q: search, registry, page: String(page) })}`,
     revision,
+    role,
   )
   const confirm = useConfirm()
   if (selected)
     return (
       <PackageDetails
         id={selected}
+        role={role}
         onBack={() => {
           setSelected('')
           setRevision(revision + 1)
@@ -139,7 +141,7 @@ export function Packages() {
           </div>
         </div>
       </Card>
-      <Card className="mt-6">
+      {role === 'admin' && <Card className="mt-6">
         <CardHeader>
           <CardTitle>Clear a registry cache</CardTitle>
         </CardHeader>
@@ -171,13 +173,13 @@ export function Packages() {
             ))}
           </div>
         </CardContent>
-      </Card>
+      </Card>}
     </>
   )
 }
-function PackageDetails({ id, onBack }: { id: string; onBack: () => void }) {
+function PackageDetails({ id, onBack, role }: { id: string; onBack: () => void; role: DashboardRole }) {
   const [revision, setRevision] = useState(0)
-  const result = useData<{ package: Package; artifacts: Artifact[] }>(`/packages/${id}`, revision)
+  const result = useData<{ package: Package; artifacts: Artifact[] }>(`/packages/${id}`, revision, role)
   const confirm = useConfirm()
   if (!result.data) return result.loading ? <Loading /> : <ErrorMessage message={result.error} />
   const item = result.data.package
@@ -206,10 +208,10 @@ function PackageDetails({ id, onBack }: { id: string; onBack: () => void }) {
           <h1>{item.name}</h1>
           <p>Last requested {date(item.last_access)}</p>
         </div>
-        <Button variant="outline" onClick={() => remove()}>
+        {role === 'admin' && <Button variant="outline" onClick={() => remove()}>
           <Trash2 />
           Clear package
-        </Button>
+        </Button>}
       </div>
       <ErrorMessage message={result.error} />
       <div className="stats-grid">
@@ -248,10 +250,10 @@ function PackageDetails({ id, onBack }: { id: string; onBack: () => void }) {
           <CardHeader>
             <div className="section-heading">
               <CardTitle>{isDistro(item.registry) ? 'Repository file' : `Version ${version}`}</CardTitle>
-              <Button variant="ghost" size="sm" onClick={() => remove(version)}>
+              {role === 'admin' && <Button variant="ghost" size="sm" onClick={() => remove(version)}>
                 <Trash2 />
                 {isDistro(item.registry) ? 'Delete file' : 'Delete version'}
-              </Button>
+              </Button>}
             </div>
           </CardHeader>
           <Table>
@@ -261,9 +263,9 @@ function PackageDetails({ id, onBack }: { id: string; onBack: () => void }) {
                 <TableHead>Size</TableHead>
                 <TableHead>Downloaded</TableHead>
                 <TableHead>Expires</TableHead>
-                <TableHead>
+                {role === 'admin' && <TableHead>
                   <span className="sr-only">Actions</span>
-                </TableHead>
+                </TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -282,7 +284,7 @@ function PackageDetails({ id, onBack }: { id: string; onBack: () => void }) {
                     <TableCell className="text-xs">
                       {artifact.expires_at === null ? 'Forever' : date(artifact.expires_at)}
                     </TableCell>
-                    <TableCell>
+                    {role === 'admin' && <TableCell>
                       <Button
                         variant="ghost"
                         size="icon"
@@ -300,7 +302,7 @@ function PackageDetails({ id, onBack }: { id: string; onBack: () => void }) {
                       >
                         <Trash2 />
                       </Button>
-                    </TableCell>
+                    </TableCell>}
                   </TableRow>
                 ))}
             </TableBody>

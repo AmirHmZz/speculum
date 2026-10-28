@@ -1897,21 +1897,245 @@ async fn onboard_portal_user(
         token["id"].as_str().unwrap().into(),
     )
 }
-async fn personal(h: &Harness, session: &PortalSession) -> Value {
+// Personal accounting is tested internally; dashboard APIs expose shared global data.
+async fn personal(h: &Harness, user_id: &str) -> Value {
     tokio::task::yield_now().await;
     h.app.deliveries.close();
     h.app.deliveries.wait().await;
-    let response = portal_request(
-        h,
-        "user",
-        "/summary",
-        reqwest::Method::GET,
-        None,
-        Some(session),
-    )
-    .await;
-    assert_eq!(response.status(), 200);
-    response.json().await.unwrap()
+    speculum::stats::summary(&h.app, user_id).await.unwrap()
+}
+
+async fn shared_read(
+    h: &Harness,
+    admin: &PortalSession,
+    users: [&PortalSession; 2],
+    path: &str,
+) -> Value {
+    let response = portal_request(h, "admin", path, reqwest::Method::GET, None, Some(admin)).await;
+    assert_eq!(response.status(), 200, "admin {path}");
+    let expected: Value = response.json().await.unwrap();
+    for user in users {
+        let response =
+            portal_request(h, "user", path, reqwest::Method::GET, None, Some(user)).await;
+        assert_eq!(response.status(), 200, "user {path}");
+        assert_eq!(response.json::<Value>().await.unwrap(), expected, "{path}");
+    }
+    expected
+}
+
+#[tokio::test]
+async fn dashboard_reads_share_global_inventory_and_keep_mutations_admin_only() {
+    let h = Harness::new(false).await;
+    let (_, alice, token, token_id) = onboard_portal_user(&h, "alice").await;
+    let (bob_id, bob, _, _) = onboard_portal_user(&h, "bob").await;
+    let (cookie, csrf) = h.login().await;
+    let admin = PortalSession {
+        cookie,
+        csrf,
+        must_change: false,
+    };
+
+    let mut settings = h.app.snapshot().await.settings.clone();
+    let debian = settings.registries.get_mut("debian").unwrap();
+    debian.upstream_url = format!("{}/files/", h.upstream.base);
+    debian.auth_required = false;
+    h.app.save_settings(settings).await.unwrap();
+    let metadata = h.pypi().await;
+    let url = metadata["files"][0]["url"].as_str().unwrap();
+    for request in [h.client.get(url).bearer_auth(&token), h.client.get(url)] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.bytes().await.unwrap().len(), 15);
+    }
+    // Discover an npm package without caching any of its files.
+    assert_eq!(
+        h.client
+            .get(format!("{}/npm/demo", h.base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for path in [
+        "/debian/pool/main/d/demo/demo.deb",
+        "/debian/dists/stable/Release",
+    ] {
+        let response = h
+            .client
+            .get(format!("{}{path}", h.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.bytes().await.unwrap().len(), 15);
+    }
+    tokio::task::yield_now().await;
+    h.app.deliveries.close();
+    h.app.deliveries.wait().await;
+    assert_eq!(
+        speculum::stats::summary(&h.app, &bob_id).await.unwrap()["total"]["requests"],
+        0
+    );
+
+    let users = [&alice, &bob];
+    let summary = shared_read(&h, &admin, users, "/summary").await;
+    assert_eq!(summary["total"]["requests"], 4);
+    assert_eq!(summary["total"]["stored_bytes"], 45);
+    assert_eq!(summary["total"]["files"], 3);
+    assert_eq!(summary["registries"]["debian"]["files"], 2);
+    let packages = shared_read(&h, &admin, users, "/packages").await;
+    assert_eq!(packages["total"], 4);
+    let items = packages["items"].as_array().unwrap();
+    let npm = items.iter().find(|item| item["registry"] == "npm").unwrap();
+    assert_eq!(npm["files"], 0);
+    for item in items {
+        let details = shared_read(
+            &h,
+            &admin,
+            users,
+            &format!("/packages/{}", item["id"].as_str().unwrap()),
+        )
+        .await;
+        assert_eq!(details["package"], *item);
+    }
+    for path in [
+        "/packages?q=demo&registry=pypi&page_size=1",
+        "/packages?registry=debian&page_size=1&page=2",
+        "/packages?q=missing",
+        "/packages?page_size=1&page=5",
+        "/packages?page=0&page_size=0",
+    ] {
+        shared_read(&h, &admin, users, path).await;
+    }
+    for role in ["admin", "user"] {
+        let session = if role == "admin" { &admin } else { &alice };
+        assert_eq!(
+            portal_request(
+                &h,
+                role,
+                "/packages/missing",
+                reqwest::Method::GET,
+                None,
+                Some(session)
+            )
+            .await
+            .status(),
+            404
+        );
+    }
+
+    let pypi = items
+        .iter()
+        .find(|item| item["registry"] == "pypi")
+        .unwrap();
+    let details_path = format!("/packages/{}", pypi["id"].as_str().unwrap());
+    for path in ["/summary", "/packages", details_path.as_str()] {
+        assert_eq!(
+            portal_request(&h, "user", path, reqwest::Method::GET, None, None)
+                .await
+                .status(),
+            401
+        );
+    }
+    let detail = shared_read(&h, &admin, users, &details_path).await;
+    let artifact_id = detail["artifacts"][0]["id"].as_str().unwrap();
+    for path in [
+        details_path.clone(),
+        format!("{details_path}?version=1.0.0"),
+        format!("/artifacts/{artifact_id}"),
+        "/cache/pypi".into(),
+    ] {
+        assert_eq!(
+            portal_request(
+                &h,
+                "admin",
+                &path,
+                reqwest::Method::DELETE,
+                None,
+                Some(&bob)
+            )
+            .await
+            .status(),
+            401
+        );
+        assert!(
+            !portal_request(&h, "user", &path, reqwest::Method::DELETE, None, Some(&bob))
+                .await
+                .status()
+                .is_success()
+        );
+    }
+    assert_eq!(
+        portal_request(
+            &h,
+            "user",
+            &format!("/tokens/{token_id}"),
+            reqwest::Method::DELETE,
+            None,
+            Some(&bob)
+        )
+        .await
+        .status(),
+        404
+    );
+    assert_eq!(
+        portal_request(
+            &h,
+            "admin",
+            "/settings",
+            reqwest::Method::GET,
+            None,
+            Some(&bob)
+        )
+        .await
+        .status(),
+        401
+    );
+
+    assert_eq!(
+        portal_request(
+            &h,
+            "admin",
+            "/cache/pypi",
+            reqwest::Method::DELETE,
+            None,
+            Some(&admin)
+        )
+        .await
+        .status(),
+        204
+    );
+    let after = shared_read(&h, &admin, users, "/summary").await;
+    assert_eq!(after["total"]["requests"], summary["total"]["requests"]);
+    assert_eq!(after["total"]["stored_bytes"], 30);
+    assert_eq!(
+        shared_read(&h, &admin, users, &details_path).await["artifacts"],
+        json!([])
+    );
+    shared_read(&h, &admin, users, "/packages").await;
+
+    assert_eq!(
+        portal_request(
+            &h,
+            "admin",
+            &format!("/users/{bob_id}"),
+            reqwest::Method::PUT,
+            Some(json!({"username":"bob","enabled":false})),
+            Some(&admin)
+        )
+        .await
+        .status(),
+        204
+    );
+    for path in ["/summary", "/packages", details_path.as_str()] {
+        assert_eq!(
+            portal_request(&h, "user", path, reqwest::Method::GET, None, Some(&bob))
+                .await
+                .status(),
+            401
+        );
+    }
 }
 #[tokio::test]
 async fn first_login_gates_both_roles_and_passwords_cannot_download_packages() {
@@ -2023,7 +2247,13 @@ async fn first_login_gates_both_roles_and_passwords_cannot_download_packages() {
         .status(),
         200
     );
-    for path in ["/summary", "/packages", "/config", "/tokens"] {
+    for path in [
+        "/summary",
+        "/packages",
+        "/packages/missing",
+        "/config",
+        "/tokens",
+    ] {
         assert_eq!(
             portal_request(
                 &h,
@@ -2410,8 +2640,8 @@ async fn user_tokens_sessions_resets_disabling_and_expiry_are_isolated() {
 #[tokio::test]
 async fn personal_counters_ranges_failures_and_public_authentication() {
     let h = Harness::new(false).await;
-    let (_, alice, alpha, alpha_id) = onboard_portal_user(&h, "alice").await;
-    let (_, bob, beta, _) = onboard_portal_user(&h, "bob").await;
+    let (alice_id, alice, alpha, alpha_id) = onboard_portal_user(&h, "alice").await;
+    let (bob_id, _bob, beta, _) = onboard_portal_user(&h, "bob").await;
     let metadata = h.pypi().await;
     let url = metadata["files"][0]["url"].as_str().unwrap();
     assert_eq!(
@@ -2424,7 +2654,7 @@ async fn personal_counters_ranges_failures_and_public_authentication() {
             .status(),
         200
     );
-    assert_eq!(personal(&h, &alice).await["total"]["requests"], 0);
+    assert_eq!(personal(&h, &alice_id).await["total"]["requests"], 0);
     let response = h
         .client
         .get(url)
@@ -2469,8 +2699,8 @@ async fn personal_counters_ranges_failures_and_public_authentication() {
         .await
         .unwrap();
     h.client.head(url).bearer_auth(&alpha).send().await.unwrap();
-    let alice_stats = personal(&h, &alice).await;
-    let bob_stats = personal(&h, &bob).await;
+    let alice_stats = personal(&h, &alice_id).await;
+    let bob_stats = personal(&h, &bob_id).await;
     assert_eq!(alice_stats["total"]["requests"], 2);
     assert_eq!(alice_stats["total"]["misses"], 1);
     assert_eq!(alice_stats["total"]["hits"], 1);
@@ -2492,10 +2722,10 @@ async fn personal_counters_ranges_failures_and_public_authentication() {
             .status(),
         502
     );
-    let failed = personal(&h, &bob).await;
+    let failed = personal(&h, &bob_id).await;
     assert_eq!(failed["total"]["failures"], 1);
     assert_eq!(failed["total"]["upstream_bytes"], 15);
-    assert_eq!(personal(&h, &alice).await["total"]["failures"], 0);
+    assert_eq!(personal(&h, &alice_id).await["total"]["failures"], 0);
     let packages: Value = portal_request(
         &h,
         "user",
@@ -2509,7 +2739,7 @@ async fn personal_counters_ranges_failures_and_public_authentication() {
     .await
     .unwrap();
     assert_eq!(packages["total"], 1);
-    assert_eq!(packages["items"][0]["requests"], 2);
+    assert_eq!(packages["items"][0]["requests"], 5);
     let missing: Value = portal_request(
         &h,
         "user",
@@ -2536,7 +2766,7 @@ async fn personal_counters_ranges_failures_and_public_authentication() {
         .status(),
         204
     );
-    assert_eq!(personal(&h, &alice).await["total"]["requests"], 2);
+    assert_eq!(personal(&h, &alice_id).await["total"]["requests"], 2);
     let (cookie, csrf) = h.login().await;
     let admin = PortalSession {
         cookie,
@@ -2552,7 +2782,7 @@ async fn personal_counters_ranges_failures_and_public_authentication() {
         Some(&admin),
     )
     .await;
-    assert_eq!(personal(&h, &alice).await["total"]["requests"], 2);
+    assert_eq!(personal(&h, &alice_id).await["total"]["requests"], 2);
     let total: Value = portal_request(
         &h,
         "admin",
@@ -2572,7 +2802,7 @@ async fn personal_counters_ranges_failures_and_public_authentication() {
 async fn concurrent_user_downloads_and_deletion_preserve_global_accounting() {
     let h = Harness::new(false).await;
     let (alice_id, _, alpha, _) = onboard_portal_user(&h, "alice").await;
-    let (_, bob, beta, _) = onboard_portal_user(&h, "bob").await;
+    let (bob_id, _bob, beta, _) = onboard_portal_user(&h, "bob").await;
     let url = h.pypi().await["files"][0]["url"]
         .as_str()
         .unwrap()
@@ -2635,7 +2865,7 @@ async fn concurrent_user_downloads_and_deletion_preserve_global_accounting() {
     gate.release.notify_one();
     assert_eq!(first.await.unwrap().len(), 15);
     assert_eq!(second.await.unwrap().len(), 15);
-    let stats = personal(&h, &bob).await;
+    let stats = personal(&h, &bob_id).await;
     assert_eq!(stats["total"]["requests"], 1);
     assert_eq!(stats["total"]["upstream_downloads"], 0);
     assert_eq!(h.upstream.files.load(Ordering::SeqCst), 1);
