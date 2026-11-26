@@ -13,7 +13,7 @@ use futures_util::{StreamExt, TryStreamExt};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use sqlx::Row;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Instant};
 use tokio::{
@@ -36,6 +36,10 @@ pub struct Artifact {
     pub size: i64,
     pub content_type: Option<String>,
     pub is_sidecar: bool,
+    #[serde(skip)]
+    npm_integrity: Option<NpmIntegrity>,
+    #[serde(skip)]
+    body_sha256: Option<String>,
 }
 impl Artifact {
     fn from_row(row: sqlx::sqlite::SqliteRow) -> Result<Self> {
@@ -53,6 +57,12 @@ impl Artifact {
             size: row.get("size"),
             content_type: row.get("content_type"),
             is_sidecar: row.get("is_sidecar"),
+            npm_integrity: row
+                .get::<Option<String>, _>("npm_integrity")
+                .map(|value| serde_json::from_str(&value))
+                .transpose()
+                .map_err(|_| Error::bad("Invalid npm integrity"))?,
+            body_sha256: row.get("body_sha256"),
         })
     }
     pub fn expires_at(&self, runtime: &Runtime) -> Option<i64> {
@@ -69,9 +79,11 @@ impl Artifact {
         app.dir.join("artifacts").join(&self.id)
     }
 }
+const ARTIFACT_SELECT: &str = "SELECT a.*, i.npm_integrity, i.body_sha256 FROM artifacts a LEFT JOIN artifact_integrity i ON i.artifact_id=a.id";
+
 pub async fn artifact(app: &App, id: &str) -> Result<Artifact> {
     Artifact::from_row(
-        sqlx::query("SELECT * FROM artifacts WHERE id=?")
+        sqlx::query(&format!("{ARTIFACT_SELECT} WHERE a.id=?"))
             .bind(id)
             .fetch_optional(&app.db)
             .await?
@@ -88,6 +100,24 @@ pub struct ArtifactInput<'a> {
     pub sidecar: bool,
 }
 pub async fn register(app: &App, runtime: &Runtime, input: ArtifactInput<'_>) -> Result<Artifact> {
+    register_with_integrity(app, runtime, input, None).await
+}
+
+pub(crate) fn validate_artifact(runtime: &Runtime, input: &ArtifactInput<'_>) -> Result<()> {
+    if input.filename.is_empty() || input.filename.contains(['/', '\\', '\0', '\r', '\n']) {
+        return Err(Error::upstream("Invalid upstream filename"));
+    }
+    validate_url(runtime, input.registry, input.url)?;
+    Ok(())
+}
+
+pub(crate) async fn register_with_integrity(
+    app: &App,
+    runtime: &Runtime,
+    input: ArtifactInput<'_>,
+    integrity: Option<NpmIntegrity>,
+) -> Result<Artifact> {
+    validate_artifact(runtime, &input)?;
     let ArtifactInput {
         registry,
         package,
@@ -97,24 +127,62 @@ pub async fn register(app: &App, runtime: &Runtime, input: ArtifactInput<'_>) ->
         checksums,
         sidecar,
     } = input;
-    if filename.is_empty() || filename.contains(['/', '\\', '\0', '\r', '\n']) {
-        return Err(Error::upstream("Invalid upstream filename"));
-    }
-    validate_url(runtime, registry, url)?;
     let identity = &runtime.settings.registries[registry].upstream_url;
     let key = crate::auth::digest(
         &serde_json::to_string(&(registry, identity, package, version, filename)).unwrap(),
     );
-    let package_id = app.package(registry, package).await?;
-    let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO artifacts(id,key,package_id,registry,upstream_identity,version,filename,url,checksums,is_sidecar) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET url=excluded.url,checksums=excluded.checksums")
-        .bind(&id).bind(&key).bind(package_id).bind(registry).bind(identity).bind(version).bind(filename).bind(url).bind(serde_json::to_string(&checksums).unwrap()).bind(sidecar).execute(&app.db).await?;
-    Artifact::from_row(
-        sqlx::query("SELECT * FROM artifacts WHERE key=?")
-            .bind(key)
-            .fetch_one(&app.db)
-            .await?,
-    )
+    let select = format!("{ARTIFACT_SELECT} WHERE a.key=?");
+    let serialized = serde_json::to_string(&checksums).unwrap();
+    let row = if let Some(row) = sqlx::query(&select)
+        .bind(&key)
+        .fetch_optional(&app.db)
+        .await?
+    {
+        row
+    } else {
+        let package_id = app.package(registry, package).await?;
+        sqlx::query("INSERT INTO artifacts(id,key,package_id,registry,upstream_identity,version,filename,url,checksums,is_sidecar) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO NOTHING")
+            .bind(uuid::Uuid::new_v4().to_string()).bind(&key).bind(package_id).bind(registry).bind(identity)
+            .bind(version).bind(filename).bind(url).bind(&serialized).bind(sidecar).execute(&app.db).await?;
+        sqlx::query(&select).bind(&key).fetch_one(&app.db).await?
+    };
+    let item = Artifact::from_row(row)?;
+    if item.url == url && item.checksums == checksums && item.npm_integrity == integrity {
+        return Ok(item);
+    }
+    let _write = app.artifact_lock(&item.id).write_owned().await;
+    let current = artifact(app, &item.id).await?;
+    let changed = current.checksums != checksums || current.npm_integrity != integrity;
+    let legacy_npm_upgrade =
+        registry == "npm" && current.npm_integrity.is_none() && integrity.is_some();
+    let mut tx = app.db.begin().await?;
+    if changed {
+        let update = if legacy_npm_upgrade {
+            "UPDATE artifacts SET url=?,checksums=? WHERE id=?"
+        } else {
+            "UPDATE artifacts SET url=?,checksums=?,downloaded_at=NULL,size=0,content_type=NULL WHERE id=?"
+        };
+        sqlx::query(update)
+            .bind(url)
+            .bind(serialized)
+            .bind(&item.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO artifact_integrity(artifact_id,npm_integrity) VALUES(?,?) ON CONFLICT(artifact_id) DO UPDATE SET npm_integrity=excluded.npm_integrity,body_sha256=NULL")
+            .bind(&item.id).bind(integrity.map(|value| serde_json::to_string(&value).unwrap()))
+            .execute(&mut *tx).await?;
+    } else if current.url != url {
+        sqlx::query("UPDATE artifacts SET url=? WHERE id=?")
+            .bind(url)
+            .bind(&item.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    if changed && !legacy_npm_upgrade && !crate::config::is_distro(registry) {
+        remove_body(item.path(app)).await?;
+    }
+    artifact(app, &item.id).await
 }
 pub fn validate_url(runtime: &Runtime, kind: &str, value: &str) -> Result<Url> {
     let url = Url::parse(value).map_err(|_| Error::upstream("Invalid upstream URL"))?;
@@ -142,10 +210,10 @@ pub fn validate_url(runtime: &Runtime, kind: &str, value: &str) -> Result<Url> {
 pub async fn upstream(
     runtime: &Runtime,
     kind: &str,
-    method: Method,
+    mut method: Method,
     url: &str,
-    headers: HeaderMap,
-    body: Option<bytes::Bytes>,
+    mut headers: HeaderMap,
+    mut body: Option<bytes::Bytes>,
 ) -> Result<reqwest::Response> {
     let mut url = validate_url(runtime, kind, url)?;
     for _ in 0..6 {
@@ -159,7 +227,14 @@ pub async fn upstream(
             .send()
             .await
             .map_err(|_| Error::upstream("Unable to reach upstream"))?;
-        if response.status().is_redirection() && response.status() != StatusCode::NOT_MODIFIED {
+        if matches!(
+            response.status(),
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        ) {
             let target = response
                 .headers()
                 .get("location")
@@ -172,6 +247,18 @@ pub async fn upstream(
                     .map_err(|_| Error::upstream("Invalid upstream redirect"))?
                     .as_str(),
             )?;
+            if response.status() == StatusCode::SEE_OTHER && method != Method::HEAD {
+                method = Method::GET;
+                body = None;
+                for name in [
+                    "content-type",
+                    "content-encoding",
+                    "content-length",
+                    "transfer-encoding",
+                ] {
+                    headers.remove(name);
+                }
+            }
             continue;
         }
         return Ok(response);
@@ -232,18 +319,52 @@ pub async fn metadata(
     url: &str,
     accept: &str,
 ) -> Result<(Vec<u8>, String)> {
+    metadata_with(
+        app,
+        runtime,
+        kind,
+        url,
+        accept,
+        false,
+        |bytes, content_type, _| {
+            validate_metadata(kind, url, content_type, bytes)?;
+            Ok((bytes.to_vec(), content_type.to_owned()))
+        },
+    )
+    .await
+}
+
+pub(crate) async fn metadata_with<T>(
+    app: &App,
+    runtime: &Runtime,
+    kind: &str,
+    url: &str,
+    accept: &str,
+    force: bool,
+    parse: impl Fn(&[u8], &str, Option<&Url>) -> Result<T>,
+) -> Result<T> {
     let key = crate::auth::digest(&format!("{kind}\n{url}\n{accept}"));
     let _lock = app
         .artifact_lock(&format!("metadata:{key}"))
         .write_owned()
         .await;
-    let cached = sqlx::query("SELECT * FROM metadata WHERE key=?")
+    let cached = sqlx::query("SELECT m.*, s.url AS source_url FROM metadata m LEFT JOIN metadata_sources s ON s.key=m.key WHERE m.key=?")
         .bind(&key)
         .fetch_optional(&app.db)
         .await?;
-    if let Some(row) = &cached
+    let mut parsed = cached.as_ref().and_then(|row| {
+        let bytes: Vec<u8> = row.get("body");
+        let content_type: String = row.get("content_type");
+        let source = row
+            .get::<Option<String>, _>("source_url")
+            .and_then(|url| Url::parse(&url).ok());
+        parse(&bytes, &content_type, source.as_ref()).ok()
+    });
+    if !force
+        && let Some(row) = &cached
         && app.now().saturating_sub(row.get::<i64, _>("fetched_at"))
             < runtime.settings.registries[kind].metadata_freshness_seconds as i64
+        && let Some(value) = parsed.take()
     {
         tracing::debug!(
             registry = kind,
@@ -251,7 +372,7 @@ pub async fn metadata(
             cache = "hit",
             "Cache outcome"
         );
-        return Ok((row.get("body"), row.get("content_type")));
+        return Ok(value);
     }
     tracing::debug!(
         registry = kind,
@@ -266,7 +387,10 @@ pub async fn metadata(
             .parse()
             .map_err(|_| Error::bad("Invalid Accept header"))?,
     );
-    if let Some(row) = &cached {
+    if !force
+        && parsed.is_some()
+        && let Some(row) = &cached
+    {
         if let Some(etag) = row.get::<Option<String>, _>("etag")
             && let Ok(value) = etag.parse()
         {
@@ -285,41 +409,77 @@ pub async fn metadata(
         let response = upstream(runtime, kind, Method::GET, url, headers, None).await?;
         status = Some(response.status().as_u16());
         if response.status() == StatusCode::NOT_MODIFIED {
-            let row = cached.as_ref().ok_or_else(|| Error::upstream("Unexpected upstream 304"))?;
-            sqlx::query("UPDATE metadata SET fetched_at=? WHERE key=?").bind(app.now()).bind(&key).execute(&app.db).await?;
+            let row = cached.as_ref().filter(|_| parsed.is_some() && !force)
+                .ok_or_else(|| Error::upstream("Unexpected upstream 304"))?;
+            let final_url = response.url();
+            let source: Option<String> = row.get("source_url");
+            let value = if source.as_deref() == Some(final_url.as_str()) {
+                parsed.take().unwrap()
+            } else {
+                let bytes: Vec<u8> = row.get("body");
+                let content_type: String = row.get("content_type");
+                parse(&bytes, &content_type, Some(final_url))?
+            };
+            let mut tx = app.db.begin().await?;
+            sqlx::query("UPDATE metadata SET fetched_at=? WHERE key=?").bind(app.now()).bind(&key).execute(&mut *tx).await?;
+            sqlx::query(STORE_METADATA_SOURCE).bind(&key).bind(final_url.as_str()).execute(&mut *tx).await?;
+            tx.commit().await?;
             tracing::debug!(registry=kind, resource_kind="metadata", cache="revalidated", "Cache outcome");
-            return Ok((row.get("body"), row.get("content_type")));
+            return Ok(value);
         }
-        if !response.status().is_success() {
-            return Err(if response.status() == StatusCode::NOT_FOUND { Error::not_found() } else { Error::upstream("Upstream metadata request failed") });
+        if response.status() != StatusCode::OK {
+            return Err(match response.status() {
+                StatusCode::NOT_FOUND => Error::not_found(),
+                StatusCode::GONE if kind == "go" => Error(StatusCode::GONE, "Go resource is unavailable".into()),
+                _ => Error::upstream("Upstream metadata request failed"),
+            });
         }
         let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_owned();
         let etag = response.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
         let modified = response.headers().get("last-modified").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let source = response.url().clone();
         let mut bytes = Vec::new(); let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await { let chunk = chunk.map_err(|_| Error::upstream("Interrupted metadata response"))?; transferred += chunk.len() as u64; if bytes.len() + chunk.len() > 64 * 1024 * 1024 { return Err(Error::upstream("Metadata exceeds 64 MiB limit")); } bytes.extend_from_slice(&chunk); }
-        validate_metadata(kind, url, &content_type, &bytes)?;
+        let value = parse(&bytes, &content_type, Some(&source))?;
+        let mut tx = app.db.begin().await?;
         sqlx::query("INSERT INTO metadata(key,registry,body,content_type,etag,last_modified,fetched_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body,content_type=excluded.content_type,etag=excluded.etag,last_modified=excluded.last_modified,fetched_at=excluded.fetched_at")
-            .bind(&key).bind(kind).bind(&bytes).bind(&content_type).bind(etag).bind(modified).bind(app.now()).execute(&app.db).await?;
-        Ok((bytes,content_type))
+            .bind(&key).bind(kind).bind(&bytes).bind(&content_type).bind(etag).bind(modified).bind(app.now()).execute(&mut *tx).await?;
+        sqlx::query(STORE_METADATA_SOURCE)
+            .bind(&key).bind(source.as_str()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(value)
     }.await;
     fetch.finish(&fetched, status, transferred);
     match fetched {
         Ok(value) => Ok(value),
-        Err(error) if error.0 != StatusCode::NOT_FOUND && cached.is_some() => {
+        Err(error)
+            if !force
+                && !matches!(error.0, StatusCode::NOT_FOUND | StatusCode::GONE)
+                && parsed.is_some() =>
+        {
             tracing::warn!(registry=kind, resource_kind="metadata", host=%fetch.host, path=%fetch.path, cache="stale", error=%error.1, "Serving stale metadata after upstream failure");
-            let row = cached.unwrap();
-            Ok((row.get("body"), row.get("content_type")))
+            Ok(parsed.unwrap())
         }
         Err(error) => Err(error),
     }
 }
+const STORE_METADATA_SOURCE: &str = "INSERT INTO metadata_sources(key,url) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET url=excluded.url";
+
 fn validate_metadata(kind: &str, url: &str, content_type: &str, bytes: &[u8]) -> Result<()> {
     // Cargo config is a JSON document; crate index resources are JSON Lines.
     // Upstream content types do not reliably distinguish these resources.
     let cargo_config =
         kind == "cargo" && Url::parse(url).is_ok_and(|url| url.path().ends_with("/config.json"));
-    if (kind == "npm" || cargo_config || (kind != "cargo" && content_type.contains("json")))
+    if cargo_config {
+        let config: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|_| Error::upstream("Invalid upstream Cargo config"))?;
+        let url = config["dl"]
+            .as_str()
+            .and_then(|value| Url::parse(value).ok());
+        if !url.is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()) {
+            return Err(Error::upstream("Invalid Cargo download URL"));
+        }
+    } else if (kind == "npm" || (kind != "cargo" && content_type.contains("json")))
         && serde_json::from_slice::<serde_json::Value>(bytes).is_err()
     {
         return Err(Error::upstream("Invalid upstream JSON metadata"));
@@ -327,11 +487,20 @@ fn validate_metadata(kind: &str, url: &str, content_type: &str, bytes: &[u8]) ->
     if kind == "cargo" && !cargo_config {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| Error::upstream("Invalid Cargo index encoding"))?;
-        if text
-            .lines()
-            .any(|line| serde_json::from_str::<serde_json::Value>(line).is_err())
-        {
-            return Err(Error::upstream("Invalid Cargo index entries"));
+        if text.is_empty() {
+            return Err(Error::upstream("Empty Cargo index"));
+        }
+        for line in text.lines() {
+            let row: serde_json::Value = serde_json::from_str(line)
+                .map_err(|_| Error::upstream("Invalid Cargo index entries"))?;
+            if row["vers"].as_str().is_none()
+                || row["name"].as_str().is_none()
+                || !row["cksum"].as_str().is_some_and(|value| {
+                    value.len() == 64 && value.bytes().all(|x| x.is_ascii_hexdigit())
+                })
+            {
+                return Err(Error::upstream("Invalid Cargo index entry"));
+            }
         }
     }
     Ok(())
@@ -394,12 +563,25 @@ async fn download_inner(
     )
     .await?;
     *status = Some(response.status().as_u16());
-    if !response.status().is_success() {
-        return Err(if response.status() == StatusCode::NOT_FOUND {
-            Error::not_found()
-        } else {
-            Error::upstream("Upstream artifact request failed")
+    if response.status() != StatusCode::OK {
+        return Err(match response.status() {
+            StatusCode::NOT_FOUND => Error::not_found(),
+            StatusCode::GONE if artifact.registry == "go" => {
+                Error(StatusCode::GONE, "Go resource is unavailable".into())
+            }
+            status if artifact_url_rejected(status) && artifact.registry == "npm" => {
+                Error(status, "Upstream artifact request failed".into())
+            }
+            _ => Error::upstream("Upstream artifact request failed"),
         });
+    }
+    if response
+        .headers()
+        .get_all("content-encoding")
+        .iter()
+        .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(Error::upstream("Upstream ignored identity encoding"));
     }
     let content_type = response
         .headers()
@@ -409,7 +591,7 @@ async fn download_inner(
         .to_owned();
     let expected_length = response.content_length();
     let mut file = tokio::fs::File::create(&path).await?;
-    let (mut sha256, mut sha512, mut sha1) = (Sha256::new(), Sha512::new(), Sha1::new());
+    let mut hashes = BodyHashes::default();
     let mut size = 0i64;
     let mut stream = response.bytes_stream();
     crate::stats::record(
@@ -427,38 +609,31 @@ async fn download_inner(
             let chunk = chunk.map_err(|_| Error::upstream("Interrupted artifact download"))?;
             size += chunk.len() as i64;
             *transferred += chunk.len() as u64;
-            sha256.update(&chunk);
-            sha512.update(&chunk);
-            sha1.update(&chunk);
+            hashes.update(&chunk);
             file.write_all(&chunk).await?;
         }
         if expected_length.is_some_and(|length| length != size as u64) {
             return Err(Error::upstream("Incomplete artifact download"));
         }
-        let actual = BTreeMap::from([
-            ("sha256", format!("{:x}", sha256.finalize())),
-            ("sha512", format!("{:x}", sha512.finalize())),
-            ("sha1", format!("{:x}", sha1.finalize())),
-        ]);
-        for (algorithm, expected) in &artifact.checksums {
-            if let Some(hash) = actual.get(algorithm.as_str())
-                && !hash.eq_ignore_ascii_case(expected)
-            {
-                return Err(Error::upstream("Artifact checksum mismatch"));
-            }
-        }
+        let sha256 = hashes.verify(artifact)?;
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
-        // A fresh UUID destination makes promotion atomic on Windows as well as Unix.
         tokio::fs::rename(&path, artifact.path(app)).await?;
+        let mut tx = app.db.begin().await?;
         sqlx::query("UPDATE artifacts SET downloaded_at=?,size=?,content_type=? WHERE id=?")
             .bind(app.now())
             .bind(size)
             .bind(content_type)
             .bind(&artifact.id)
-            .execute(&app.db)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query(STORE_BODY_HASH)
+            .bind(&artifact.id)
+            .bind(sha256)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
     .await;
@@ -475,21 +650,107 @@ async fn download_inner(
     drop(temporary);
     result
 }
-pub fn sri_checksums(value: &str) -> BTreeMap<String, String> {
-    let mut result = BTreeMap::new();
-    // SRI allows alternatives within an algorithm; npm emits one digest per algorithm.
+const STORE_BODY_HASH: &str = "INSERT INTO artifact_integrity(artifact_id,body_sha256) VALUES(?,?) ON CONFLICT(artifact_id) DO UPDATE SET body_sha256=excluded.body_sha256";
+
+pub(crate) fn artifact_url_rejected(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct NpmIntegrity {
+    algorithm: String,
+    digests: std::collections::BTreeSet<String>,
+}
+
+pub(crate) fn npm_integrity(value: &str) -> Option<NpmIntegrity> {
+    let algorithms = [("sha1", 20), ("sha256", 32), ("sha384", 48), ("sha512", 64)];
+    let mut digests = BTreeMap::<usize, std::collections::BTreeSet<String>>::new();
     for item in value.split_whitespace() {
         if let Some((algorithm, encoded)) = item.split_once('-')
-            && matches!(algorithm, "sha256" | "sha512" | "sha1")
+            && let Some(rank) = algorithms.iter().position(|(name, _)| *name == algorithm)
             && let Ok(bytes) = STANDARD.decode(encoded.split('?').next().unwrap_or(encoded))
+            && bytes.len() == algorithms[rank].1
         {
-            result.insert(
-                algorithm.into(),
-                bytes.iter().map(|b| format!("{b:02x}")).collect(),
-            );
+            digests
+                .entry(rank)
+                .or_default()
+                .insert(bytes.iter().map(|b| format!("{b:02x}")).collect());
         }
     }
-    result
+    digests.pop_last().map(|(rank, digests)| NpmIntegrity {
+        algorithm: algorithms[rank].0.into(),
+        digests,
+    })
+}
+
+#[derive(Default)]
+struct BodyHashes {
+    sha1: Sha1,
+    sha256: Sha256,
+    sha384: Sha384,
+    sha512: Sha512,
+}
+
+impl BodyHashes {
+    fn update(&mut self, bytes: &[u8]) {
+        self.sha1.update(bytes);
+        self.sha256.update(bytes);
+        self.sha384.update(bytes);
+        self.sha512.update(bytes);
+    }
+
+    fn verify(self, item: &Artifact) -> Result<String> {
+        let sha256 = format!("{:x}", self.sha256.finalize());
+        let actual = BTreeMap::from([
+            ("sha1", format!("{:x}", self.sha1.finalize())),
+            ("sha256", sha256.clone()),
+            ("sha384", format!("{:x}", self.sha384.finalize())),
+            ("sha512", format!("{:x}", self.sha512.finalize())),
+        ]);
+        let matches = if let Some(integrity) = &item.npm_integrity {
+            actual
+                .get(integrity.algorithm.as_str())
+                .is_some_and(|hash| integrity.digests.contains(hash))
+        } else {
+            item.checksums.iter().all(|(algorithm, expected)| {
+                actual
+                    .get(algorithm.as_str())
+                    .is_none_or(|hash| hash.eq_ignore_ascii_case(expected))
+            })
+        };
+        if !matches {
+            return Err(Error::upstream("Artifact checksum mismatch"));
+        }
+        Ok(sha256)
+    }
+}
+
+async fn verify_cached_body(app: &App, item: &mut Artifact) -> Result<bool> {
+    if item.body_sha256.is_some() {
+        return Ok(true);
+    }
+    let file = tokio::fs::File::open(item.path(app)).await?;
+    if file.metadata().await?.len() != item.size as u64 {
+        return Ok(false);
+    }
+    let mut hashes = BodyHashes::default();
+    let mut stream = ReaderStream::new(file);
+    while let Some(chunk) = stream.next().await {
+        hashes.update(&chunk?);
+    }
+    let Ok(sha256) = hashes.verify(item) else {
+        return Ok(false);
+    };
+    sqlx::query(STORE_BODY_HASH)
+        .bind(&item.id)
+        .bind(&sha256)
+        .execute(&app.db)
+        .await?;
+    item.body_sha256 = Some(sha256);
+    Ok(true)
 }
 struct Delivery {
     app: Arc<App>,
@@ -620,7 +881,21 @@ pub async fn serve(
     method: Method,
     user_id: Option<String>,
 ) -> Result<Response> {
+    serve_attempt(app, (kind, id, filename), headers, method, user_id, true).await
+}
+
+pub(crate) async fn serve_attempt(
+    app: Arc<App>,
+    target: (&str, &str, Option<&str>),
+    headers: HeaderMap,
+    method: Method,
+    user_id: Option<String>,
+    count_request: bool,
+) -> Result<Response> {
+    let (kind, id, filename) = target;
     let _maintenance = app.maintenance.read().await;
+    let lock = app.artifact_lock(id);
+    let mut lease = lock.clone().read_owned().await;
     let mut item = artifact(&app, id).await?;
     if item.registry != kind || filename.is_some_and(|name| item.filename != name) {
         return Err(Error::not_found());
@@ -632,10 +907,19 @@ pub async fn serve(
             "Upstream changed; refresh package metadata".into(),
         ));
     }
-    let lock = app.artifact_lock(id);
-    let mut lease = lock.clone().read_owned().await;
     let mut valid =
         item.valid(&runtime, app.now()) && tokio::fs::try_exists(item.path(&app)).await?;
+    if valid && item.body_sha256.is_none() {
+        drop(lease);
+        let write = lock.clone().write_owned().await;
+        item = artifact(&app, id).await?;
+        valid = item.valid(&runtime, app.now()) && tokio::fs::try_exists(item.path(&app)).await?;
+        if valid && !verify_cached_body(&app, &mut item).await? {
+            evict_language_body(&app, &item).await?;
+            valid = false;
+        }
+        lease = tokio::sync::OwnedRwLockWriteGuard::downgrade(write);
+    }
     tracing::debug!(registry=kind, resource_kind="artifact", artifact_id=id, filename=%item.filename, version=%item.version, cache=if valid { "hit" } else { "miss" }, "Cache outcome");
     if method == Method::HEAD && !valid {
         drop(lease);
@@ -684,7 +968,7 @@ pub async fn serve(
             .insert("cache-control", "no-cache".parse().unwrap());
         return Ok(result);
     }
-    if method == Method::GET {
+    if method == Method::GET && count_request {
         crate::stats::record(
             &app,
             &item.package_id,
@@ -710,7 +994,9 @@ pub async fn serve(
                 "Upstream changed; refresh package metadata".into(),
             ));
         }
-        valid = item.valid(&latest, app.now()) && tokio::fs::try_exists(item.path(&app)).await?;
+        valid = item.valid(&latest, app.now())
+            && tokio::fs::try_exists(item.path(&app)).await?
+            && verify_cached_body(&app, &mut item).await?;
         if valid {
             tracing::debug!(
                 registry = kind,
@@ -721,13 +1007,7 @@ pub async fn serve(
             );
         }
         if !valid {
-            if tokio::fs::try_exists(item.path(&app)).await? {
-                tokio::fs::remove_file(item.path(&app)).await?;
-            }
-            sqlx::query("UPDATE artifacts SET downloaded_at=NULL,size=0 WHERE id=?")
-                .bind(id)
-                .execute(&app.db)
-                .await?;
+            evict_language_body(&app, &item).await?;
             if let Err(error) = download(&app, &latest, &item, user_id.as_deref()).await {
                 crate::stats::record(
                     &app,
@@ -743,11 +1023,7 @@ pub async fn serve(
             }
         }
         item = artifact(&app, id).await?;
-        drop(write);
-        lease = lock.read_owned().await;
-        if !tokio::fs::try_exists(item.path(&app)).await? {
-            return Err(Error::not_found());
-        }
+        lease = tokio::sync::OwnedRwLockWriteGuard::downgrade(write);
     }
     let descriptor = FileDescriptor {
         path: item.path(&app),
@@ -755,7 +1031,12 @@ pub async fn serve(
             std::time::UNIX_EPOCH
                 + std::time::Duration::from_secs(item.downloaded_at.unwrap_or(0).max(0) as u64),
         ),
-        etag: format!("\"{}-{}\"", item.id, item.downloaded_at.unwrap_or(0)),
+        etag: format!(
+            "\"{}\"",
+            item.body_sha256
+                .as_deref()
+                .ok_or_else(|| Error::upstream("Missing artifact body hash"))?
+        ),
     };
     cached_response(
         app.clone(),
@@ -796,7 +1077,8 @@ pub(crate) async fn cached_response(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| httpdate::parse_http_date(s).ok())
                 .is_some_and(|date| date >= httpdate::parse_http_date(&modified).unwrap());
-    let range = if unchanged
+    let range = if method != Method::GET
+        || unchanged
         || headers
             .get("if-range")
             .and_then(|v| v.to_str().ok())
@@ -882,29 +1164,76 @@ pub async fn evict(app: &App, id: &str, expired_only: bool) -> Result<bool> {
     if expired_only && item.valid(&app.snapshot().await, app.now()) {
         return Ok(false);
     }
-    let path = if crate::config::is_distro(&item.registry) {
-        crate::registries::distro::evicted_path(app, id).await?
-    } else {
-        Some(item.path(app))
-    };
-    if let Some(path) = path {
-        match tokio::fs::remove_file(path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+    if crate::config::is_distro(&item.registry) {
+        if let Some(path) = crate::registries::distro::evicted_path(app, id).await? {
+            remove_body(path).await?;
         }
+    } else {
+        evict_language_body(app, &item).await?;
     }
-    sqlx::query("UPDATE artifacts SET downloaded_at=NULL,size=0 WHERE id=?")
-        .bind(id)
-        .execute(&app.db)
-        .await?;
     Ok(true)
 }
+
+pub(crate) const CLEAR_ARTIFACT_BODY: &str =
+    "UPDATE artifacts SET downloaded_at=NULL,size=0,content_type=NULL WHERE id=?";
+
+async fn evict_language_body(app: &App, item: &Artifact) -> Result<()> {
+    let mut tx = app.db.begin().await?;
+    sqlx::query(CLEAR_ARTIFACT_BODY)
+        .bind(&item.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE artifact_integrity SET body_sha256=NULL WHERE artifact_id=?")
+        .bind(&item.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    remove_body(item.path(app)).await
+}
+
+async fn remove_body(path: PathBuf) -> Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) async fn startup(db: &sqlx::SqlitePool, dir: &std::path::Path) -> anyhow::Result<()> {
+    let folder = dir.join("artifacts");
+    let live: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT id FROM artifacts WHERE downloaded_at IS NOT NULL AND registry IN ('pypi','npm','cargo','go')",
+    ).fetch_all(db).await?.into_iter().collect();
+    for id in &live {
+        if !folder.join(id).is_file() {
+            let mut tx = db.begin().await?;
+            sqlx::query(CLEAR_ARTIFACT_BODY)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE artifact_integrity SET body_sha256=NULL WHERE artifact_id=?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+    }
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && !live.contains(&*entry.file_name().to_string_lossy()) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn cleanup(app: &App) -> Result<()> {
     let _maintenance = app.maintenance.read().await;
-    for row in sqlx::query("SELECT * FROM artifacts WHERE downloaded_at IS NOT NULL")
-        .fetch_all(&app.db)
-        .await?
+    for row in sqlx::query(&format!(
+        "{ARTIFACT_SELECT} WHERE a.downloaded_at IS NOT NULL"
+    ))
+    .fetch_all(&app.db)
+    .await?
     {
         let item = Artifact::from_row(row)?;
         if !item.valid(&app.snapshot().await, app.now()) {
@@ -971,7 +1300,13 @@ mod metadata_tests {
                     "cargo",
                     url,
                     content_type,
-                    b"{\"vers\":\"1.0.0\"}\n{\"vers\":\"2.0.0\"}\n"
+                    concat!(
+                        "{\"name\":\"demo\",\"vers\":\"1.0.0\",\"cksum\":\"",
+                        "0000000000000000000000000000000000000000000000000000000000000000\"}\n",
+                        "{\"name\":\"demo\",\"vers\":\"2.0.0\",\"cksum\":\"",
+                        "0000000000000000000000000000000000000000000000000000000000000000\"}\n",
+                    )
+                    .as_bytes()
                 )
                 .is_ok()
             );

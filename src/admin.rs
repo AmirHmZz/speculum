@@ -212,7 +212,7 @@ fn package_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "requests":row.get::<i64,_>("requests"),"hits":row.get::<i64,_>("hits"),"misses":row.get::<i64,_>("misses"),
         "upstream_downloads":row.get::<i64,_>("upstream_downloads"),"failures":row.get::<i64,_>("failures"),"upstream_bytes":row.get::<i64,_>("upstream_bytes"),"client_bytes":row.get::<i64,_>("client_bytes"),"last_access":row.get::<Option<i64>,_>("last_access")})
 }
-const PACKAGE_SELECT: &str = "SELECT p.*, (SELECT COUNT(DISTINCT version) FROM artifacts WHERE package_id=p.id AND downloaded_at IS NOT NULL AND is_sidecar=0) AS versions,(SELECT COUNT(*) FROM artifacts WHERE package_id=p.id AND downloaded_at IS NOT NULL) AS files, (SELECT COALESCE(SUM(size),0) FROM artifacts WHERE package_id=p.id AND downloaded_at IS NOT NULL) AS stored_bytes FROM packages p";
+const PACKAGE_SELECT: &str = "SELECT p.*, (SELECT COUNT(DISTINCT version) FROM artifacts WHERE package_id=p.id AND downloaded_at IS NOT NULL AND version<>'' AND is_sidecar=0) AS versions,(SELECT COUNT(*) FROM artifacts WHERE package_id=p.id AND downloaded_at IS NOT NULL) AS files, (SELECT COALESCE(SUM(size),0) FROM artifacts WHERE package_id=p.id AND downloaded_at IS NOT NULL) AS stored_bytes FROM packages p";
 fn add(totals: &mut Totals, row: &sqlx::sqlite::SqliteRow) {
     totals.packages += i64::from(row.get::<i64, _>("files") > 0);
     totals.versions += row.get::<i64, _>("versions");

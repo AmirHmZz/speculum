@@ -75,22 +75,18 @@ pub async fn startup(db: &SqlitePool, dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(&folder)?;
     let mut live = HashSet::new();
     for row in sqlx::query(
-        "SELECT artifact_id,generation FROM distro_resources WHERE generation IS NOT NULL",
+        "SELECT a.id, a.downloaded_at, r.generation FROM artifacts a LEFT JOIN distro_resources r ON r.artifact_id=a.id WHERE a.registry IN ('debian','debian-security','ubuntu','ubuntu-security','ubuntu-ports','alpine') AND (a.downloaded_at IS NOT NULL OR r.generation IS NOT NULL)",
     )
     .fetch_all(db)
     .await?
     {
-        let generation: String = row.get("generation");
-        if folder.join(&generation).is_file() {
+        if row.get::<Option<i64>, _>("downloaded_at").is_some()
+            && let Some(generation) = row.get::<Option<String>, _>("generation")
+            && folder.join(&generation).is_file()
+        {
             live.insert(generation);
         } else {
-            let id: String = row.get("artifact_id");
-            sqlx::query("UPDATE artifacts SET downloaded_at=NULL,size=0 WHERE id=?")
-                .bind(&id)
-                .execute(db)
-                .await?;
-            sqlx::query("UPDATE distro_resources SET generation=NULL,etag=NULL,last_modified=NULL,validated_at=NULL,body_hash=NULL WHERE artifact_id=?")
-                .bind(id).execute(db).await?;
+            clear_body_state(db, &row.get::<String, _>("id")).await?;
         }
     }
     for entry in std::fs::read_dir(folder)? {
@@ -106,10 +102,26 @@ pub async fn startup(db: &SqlitePool, dir: &Path) -> anyhow::Result<()> {
 
 /// Called under the shared artifact write lock by manual eviction and retention cleanup.
 pub(crate) async fn evicted_path(app: &App, id: &str) -> Result<Option<PathBuf>> {
-    let resource = Resource::load(app, id).await?;
+    let generation: Option<String> =
+        sqlx::query_scalar("SELECT generation FROM distro_resources WHERE artifact_id=?")
+            .bind(id)
+            .fetch_optional(&app.db)
+            .await?
+            .flatten();
+    clear_body_state(&app.db, id).await?;
+    Ok(generation.map(|generation| app.dir.join("distro").join(generation)))
+}
+
+async fn clear_body_state(db: &SqlitePool, id: &str) -> std::result::Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query(cache::CLEAR_ARTIFACT_BODY)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE distro_resources SET generation=NULL,etag=NULL,last_modified=NULL,validated_at=NULL,body_hash=NULL WHERE artifact_id=?")
-        .bind(id).execute(&app.db).await?;
-    Ok(resource.path(app))
+        .bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn root() -> impl IntoResponse {
@@ -212,6 +224,7 @@ pub async fn resource(
     .await?;
     let lock = app.artifact_lock(&item.id);
     let lease = lock.clone().read_owned().await;
+    let item = cache::artifact(&app, &item.id).await?;
     let cached = Resource::load(&app, &item.id).await?;
     let complete = cached.complete(&app, &item).await?;
     let fresh = complete && cached.fresh(&app, &runtime, &item, forced(&headers));

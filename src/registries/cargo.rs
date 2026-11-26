@@ -73,13 +73,19 @@ pub async fn download(
     identity: Option<axum::Extension<crate::auth::MirrorIdentity>>,
 ) -> Result<Response> {
     let path = index_path(&name)?;
-    if version.len() > 128
+    if version.is_empty()
+        || version.len() > 128
         || !version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
     {
         return Err(Error::bad("Invalid crate version"));
     }
+    let maintenance = app.maintenance.read().await;
+    let project = app
+        .artifact_lock(&format!("cargo-project:{path}"))
+        .write_owned()
+        .await;
     let runtime = app.snapshot().await;
     let (bytes, _) = cache::metadata(
         &app,
@@ -95,7 +101,7 @@ pub async fn download(
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(|row| row["vers"].as_str() == Some(&version))
         .ok_or_else(Error::not_found)?;
-    let (config, _) = cache::metadata(
+    let template = cache::metadata_with(
         &app,
         &runtime,
         "cargo",
@@ -104,13 +110,18 @@ pub async fn download(
             "config.json",
         ),
         "application/json",
+        false,
+        |bytes, _, _| {
+            let document: Value = serde_json::from_slice(bytes)
+                .map_err(|_| Error::upstream("Invalid upstream Cargo config"))?;
+            let template = document["dl"]
+                .as_str()
+                .ok_or_else(|| Error::upstream("Missing Cargo download URL"))?;
+            cache::validate_url(&runtime, "cargo", template)?;
+            Ok(template.to_owned())
+        },
     )
     .await?;
-    let config: Value = serde_json::from_slice(&config)
-        .map_err(|_| Error::upstream("Invalid upstream Cargo config"))?;
-    let template = config["dl"]
-        .as_str()
-        .ok_or_else(|| Error::upstream("Missing Cargo download URL"))?;
     let checksum = entry["cksum"]
         .as_str()
         .ok_or_else(|| Error::upstream("Missing crate checksum"))?;
@@ -136,23 +147,22 @@ pub async fn download(
             template.trim_end_matches('/')
         )
     };
-    let item = {
-        let _maintenance = app.maintenance.read().await;
-        cache::register(
-            &app,
-            &runtime,
-            ArtifactInput {
-                registry: "cargo",
-                package: &name.to_ascii_lowercase(),
-                version: &version,
-                filename: &format!("{download_name}-{version}.crate"),
-                url: &url,
-                checksums: BTreeMap::from([("sha256".into(), checksum.into())]),
-                sidecar: false,
-            },
-        )
-        .await?
-    };
+    let item = cache::register(
+        &app,
+        &runtime,
+        ArtifactInput {
+            registry: "cargo",
+            package: &name.to_ascii_lowercase(),
+            version: &version,
+            filename: &format!("{download_name}-{version}.crate"),
+            url: &url,
+            checksums: BTreeMap::from([("sha256".into(), checksum.into())]),
+            sidecar: false,
+        },
+    )
+    .await?;
+    drop(project);
+    drop(maintenance);
     cache::serve(
         app,
         "cargo",

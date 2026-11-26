@@ -14,6 +14,8 @@ use axum::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+const INSTALL_JSON: &str = "application/vnd.npm.install-v1+json";
+
 pub async fn metadata(
     State(app): State<Arc<App>>,
     OriginalUri(uri): OriginalUri,
@@ -66,27 +68,22 @@ pub async fn metadata(
         _ => return Err(Error::not_found()),
     };
     let _maintenance = app.maintenance.read().await;
+    let _project = app
+        .artifact_lock(&format!("npm-package:{name}"))
+        .write_owned()
+        .await;
     let runtime = app.snapshot().await;
     let accept = if headers
         .get("accept")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.contains("application/vnd.npm.install-v1+json"))
     {
-        "application/vnd.npm.install-v1+json"
+        INSTALL_JSON
     } else {
         "application/json"
     };
-    let url = join(
-        &runtime.settings.registries["npm"].upstream_url,
-        &encode(&name),
-    );
-    let (bytes, _) = cache::metadata(&app, &runtime, "npm", &url, accept).await?;
-    let mut document: Value =
-        serde_json::from_slice(&bytes).map_err(|_| Error::upstream("Invalid npm metadata"))?;
-    let versions = document
-        .get_mut("versions")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| Error::upstream("Missing npm versions"))?;
+    let mut document = package_document(&app, &runtime, &name, accept, false).await?;
+    let versions = document["versions"].as_object_mut().unwrap();
     for (version, data) in versions {
         let dist = data
             .get_mut("dist")
@@ -129,37 +126,74 @@ async fn register_dist(
     filename: &str,
     dist: &serde_json::Map<String, Value>,
 ) -> Result<Artifact> {
+    let (input, integrity) = distribution(name, version, filename, dist)?;
+    cache::register_with_integrity(app, runtime, input, integrity).await
+}
+
+fn distribution<'a>(
+    name: &'a str,
+    version: &'a str,
+    filename: &'a str,
+    dist: &'a serde_json::Map<String, Value>,
+) -> Result<(ArtifactInput<'a>, Option<cache::NpmIntegrity>)> {
     let tarball = dist
         .get("tarball")
         .and_then(Value::as_str)
         .ok_or_else(|| Error::upstream("Missing npm tarball"))?;
-    let mut hashes = dist
+    let integrity = dist
         .get("integrity")
         .and_then(Value::as_str)
-        .map(cache::sri_checksums)
+        .and_then(cache::npm_integrity);
+    let checksums = dist
+        .get("shasum")
+        .and_then(Value::as_str)
+        .map(|hash| BTreeMap::from([("sha1".into(), hash.into())]))
         .unwrap_or_default();
-    if hashes.is_empty()
-        && let Some(hash) = dist.get("shasum").and_then(Value::as_str)
-    {
-        hashes = BTreeMap::from([("sha1".into(), hash.into())]);
-    }
-    cache::register(
-        app,
-        runtime,
+    Ok((
         ArtifactInput {
             registry: "npm",
             package: name,
             version,
             filename,
             url: tarball,
-            checksums: hashes,
+            checksums,
             sidecar: false,
         },
-    )
+        integrity,
+    ))
+}
+
+async fn package_document(
+    app: &App,
+    runtime: &Runtime,
+    name: &str,
+    accept: &str,
+    force: bool,
+) -> Result<Value> {
+    let url = join(
+        &runtime.settings.registries["npm"].upstream_url,
+        &encode(name),
+    );
+    cache::metadata_with(app, runtime, "npm", &url, accept, force, |bytes, _, _| {
+        let document: Value = serde_json::from_slice(bytes)
+            .map_err(|_| Error::upstream("Invalid upstream JSON metadata"))?;
+        let versions = document["versions"]
+            .as_object()
+            .ok_or_else(|| Error::upstream("Missing npm versions"))?;
+        for (version, data) in versions {
+            let dist = data["dist"]
+                .as_object()
+                .ok_or_else(|| Error::upstream("Missing npm distribution"))?;
+            let filename = format!("{}-{version}.tgz", name.rsplit('/').next().unwrap());
+            let (input, _) = distribution(name, version, &filename, dist)?;
+            cache::validate_artifact(runtime, &input)?;
+        }
+        Ok(document)
+    })
     .await
 }
 
-async fn download(
+pub(crate) async fn download(
     app: Arc<App>,
     name: &str,
     filename: &str,
@@ -181,6 +215,10 @@ async fn download(
         .ok_or_else(Error::not_found)?;
     let id = {
         let _maintenance = app.maintenance.read().await;
+        let _project = app
+            .artifact_lock(&format!("npm-package:{name}"))
+            .write_owned()
+            .await;
         let runtime = app.snapshot().await;
         // Use the same artifact as rewritten metadata URLs, including for offline installs.
         let existing: Option<String> = sqlx::query_scalar(
@@ -197,36 +235,109 @@ async fn download(
         if let Some(id) = existing {
             id
         } else {
-            let url = join(
-                &runtime.settings.registries["npm"].upstream_url,
-                &encode(name),
-            );
-            let (bytes, _) = cache::metadata(
-                &app,
-                &runtime,
-                "npm",
-                &url,
-                "application/vnd.npm.install-v1+json",
-            )
-            .await?;
-            let document: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::upstream("Invalid npm metadata"))?;
-            let data = document
-                .get("versions")
-                .and_then(Value::as_object)
-                .ok_or_else(|| Error::upstream("Missing npm versions"))?
-                .get(version)
-                .ok_or_else(Error::not_found)?;
-            let dist = data
-                .get("dist")
-                .and_then(Value::as_object)
-                .ok_or_else(|| Error::upstream("Missing npm distribution"))?;
-            register_dist(&app, &runtime, name, version, filename, dist)
+            resolve_tarball(&app, &runtime, name, version, filename, false)
                 .await?
                 .id
         }
     };
-    cache::serve(app, "npm", &id, Some(filename), headers, method, user_id).await
+    serve_tarball(app, &id, filename, headers, method, user_id).await
+}
+
+async fn resolve_tarball(
+    app: &App,
+    runtime: &Runtime,
+    name: &str,
+    version: &str,
+    filename: &str,
+    force: bool,
+) -> Result<Artifact> {
+    let document = package_document(app, runtime, name, INSTALL_JSON, force).await?;
+    let dist = document["versions"]
+        .get(version)
+        .ok_or_else(Error::not_found)?["dist"]
+        .as_object()
+        .unwrap();
+    register_dist(app, runtime, name, version, filename, dist).await
+}
+
+pub(crate) async fn serve_tarball(
+    app: Arc<App>,
+    id: &str,
+    filename: &str,
+    headers: HeaderMap,
+    method: Method,
+    user_id: Option<String>,
+) -> Result<Response> {
+    let item = cache::artifact(&app, id).await?;
+    if item.registry != "npm" || item.filename != filename {
+        return Err(Error::not_found());
+    }
+    let target = ("npm", id, Some(filename));
+    let result = cache::serve_attempt(
+        app.clone(),
+        target,
+        headers.clone(),
+        method.clone(),
+        user_id.clone(),
+        true,
+    )
+    .await;
+    let refresh = match &result {
+        Ok(response) => cache::artifact_url_rejected(response.status()),
+        Err(error) => {
+            cache::artifact_url_rejected(error.0)
+                && (error.0 == StatusCode::NOT_FOUND
+                    || error.1 == "Upstream artifact request failed")
+        }
+    };
+    if refresh && refresh_tarball(&app, &item).await? {
+        return cache::serve_attempt(app, target, headers, method, user_id, false)
+            .await
+            .map_err(tarball_error);
+    }
+    result.map_err(tarball_error)
+}
+
+fn tarball_error(error: Error) -> Error {
+    if error.1 == "Upstream artifact request failed" {
+        Error::upstream(error.1)
+    } else {
+        error
+    }
+}
+
+async fn refresh_tarball(app: &App, failed: &Artifact) -> Result<bool> {
+    let _maintenance = app.maintenance.read().await;
+    let name: String = sqlx::query_scalar("SELECT name FROM packages WHERE id=?")
+        .bind(&failed.package_id)
+        .fetch_one(&app.db)
+        .await?;
+    let _project = app
+        .artifact_lock(&format!("npm-package:{name}"))
+        .write_owned()
+        .await;
+    let runtime = app.snapshot().await;
+    if failed.upstream_identity != runtime.settings.registries["npm"].upstream_url {
+        return Ok(false);
+    }
+    let current = cache::artifact(app, &failed.id).await?;
+    if current.url != failed.url {
+        return Ok(true);
+    }
+    match resolve_tarball(
+        app,
+        &runtime,
+        &name,
+        &failed.version,
+        &failed.filename,
+        true,
+    )
+    .await
+    {
+        Ok(refreshed) => Ok(refreshed.url != failed.url),
+        Err(error) if !error.0.is_server_error() || error.0 == StatusCode::BAD_GATEWAY => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn audit(

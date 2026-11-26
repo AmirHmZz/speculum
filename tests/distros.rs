@@ -34,7 +34,15 @@ struct Upstream {
     status: AtomicU16,
     interrupted: AtomicBool,
     seen_auth: AtomicBool,
+    refresh_gate: Mutex<Option<Arc<RefreshGate>>>,
 }
+
+#[derive(Default)]
+struct RefreshGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 async fn upstream(State(state): State<Arc<Upstream>>, request: Request) -> Response {
     if request.headers().contains_key("authorization") {
         state.seen_auth.store(true, Ordering::SeqCst);
@@ -83,6 +91,11 @@ async fn upstream(State(state): State<Arc<Upstream>>, request: Request) -> Respo
             .header("content-length", "1000")
             .body(Body::from_stream(stream))
             .unwrap();
+    }
+    let gate = state.refresh_gate.lock().unwrap().clone();
+    if let Some(gate) = gate {
+        gate.entered.notify_one();
+        gate.release.notified().await;
     }
     Response::builder()
         .header("content-type", "application/octet-stream")
@@ -588,6 +601,39 @@ async fn distro_retention_cleanup_and_registry_clear_preserve_statistics() {
 }
 
 #[tokio::test]
+async fn reader_queued_during_distro_refresh_uses_new_body_and_size() {
+    let h = Harness::new(false).await;
+    let path = "/debian/dists/stable/InRelease";
+    h.body(path, "old");
+    assert_eq!(h.get(path).await.text().await.unwrap(), "old");
+    h.advance();
+    h.body(path, "replacement with a larger size");
+    let gate = Arc::new(RefreshGate::default());
+    *h.upstream.refresh_gate.lock().unwrap() = Some(gate.clone());
+    let refresh = tokio::spawn(h.request(Method::GET, path).send());
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let mut queued = tokio::spawn(h.request(Method::GET, path).send());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut queued)
+            .await
+            .is_err()
+    );
+    *h.upstream.refresh_gate.lock().unwrap() = None;
+    gate.release.notify_one();
+    for task in [refresh, queued] {
+        let response = task.await.unwrap().unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.content_length(), Some(30));
+        assert_eq!(
+            response.text().await.unwrap(),
+            "replacement with a larger size"
+        );
+    }
+}
+
+#[tokio::test]
 async fn disk_generations_survive_restart_and_missing_bodies_are_invalidated() {
     let dir = tempfile::tempdir().unwrap();
     let app = App::open(dir.path()).await.unwrap();
@@ -645,6 +691,22 @@ async fn disk_generations_survive_restart_and_missing_bodies_are_invalidated() {
             .await
             .unwrap();
     assert!(generation.is_none());
+    sqlx::query("UPDATE artifacts SET downloaded_at=1,size=19 WHERE id=?")
+        .bind(&item.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let orphan = dir
+        .path()
+        .join("distro")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::write(&orphan, b"interrupted eviction").unwrap();
+    drop(app);
+    let app = App::open(dir.path()).await.unwrap();
+    let item = speculum::cache::artifact(&app, &item.id).await.unwrap();
+    assert!(item.downloaded_at.is_none());
+    assert_eq!(item.size, 0);
+    assert!(!orphan.exists());
 }
 
 #[tokio::test]
@@ -655,6 +717,7 @@ async fn existing_settings_users_tokens_artifacts_and_generations_survive_restar
     for kind in DISTROS {
         settings.registries.remove(kind);
     }
+    settings.registries.remove("go");
     settings.registries.get_mut("npm").unwrap().enabled = false;
     let encrypted = app
         .secret
@@ -694,7 +757,15 @@ async fn existing_settings_users_tokens_artifacts_and_generations_survive_restar
     drop(app);
     let app = App::open(dir.path()).await.unwrap();
     let settings = app.snapshot().await.settings;
-    assert_eq!(settings.registries.len(), 9);
+    assert_eq!(
+        settings.registries.len(),
+        speculum::config::REGISTRIES.len()
+    );
+    assert_eq!(
+        settings.registries["go"].upstream_url,
+        "https://proxy.golang.org/"
+    );
+    assert!(settings.registries["go"].auth_required);
     assert!(!settings.registries["npm"].enabled);
     app.save_settings(settings).await.unwrap();
     assert_eq!(

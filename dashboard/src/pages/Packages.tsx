@@ -15,9 +15,12 @@ import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
 import { RegistrySelect } from '../components/registry-select'
 import { ErrorMessage, Loading, Stat, useConfirm, useData } from '../common'
 import { bytes, date, number } from '../lib/utils'
-export function Packages({ role = 'admin' }: { role?: DashboardRole }) {
+export function Packages({ role = 'admin', initialRegistry = '' }: {
+  role?: DashboardRole
+  initialRegistry?: string
+}) {
   const [search, setSearch] = useState('')
-  const [registry, setRegistry] = useState('')
+  const [registry, setRegistry] = useState(initialRegistry)
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState('')
   const [revision, setRevision] = useState(0)
@@ -43,7 +46,7 @@ export function Packages({ role = 'admin' }: { role?: DashboardRole }) {
       <div className="page-heading">
         <div>
           <h1>Packages</h1>
-          <p>Inspect packages, repository files, and their footprint.</p>
+            <p>Search mirrored packages and inspect their cached files.</p>
         </div>
         <Button variant="outline" onClick={() => setRevision(revision + 1)}>
           Refresh
@@ -95,7 +98,7 @@ export function Packages({ role = 'admin' }: { role?: DashboardRole }) {
                   </button>
                 </TableCell>
                 <TableCell>
-                  <span className={`registry-tag ${item.registry}`}>{item.registry}</span>
+                  <span className={`registry-tag ${item.registry}`}>{labels[item.registry]}</span>
                 </TableCell>
                 <TableCell>{isDistro(item.registry) ? '—' : number(item.versions)}</TableCell>
                 <TableCell>{bytes(item.stored_bytes)}</TableCell>

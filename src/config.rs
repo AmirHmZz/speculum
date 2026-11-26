@@ -11,10 +11,11 @@ pub const DISTROS: [&str; 6] = [
     "ubuntu-ports",
     "alpine",
 ];
-pub const REGISTRIES: [&str; 9] = [
+pub const REGISTRIES: [&str; 10] = [
     "pypi",
     "npm",
     "cargo",
+    "go",
     "debian",
     "debian-security",
     "ubuntu",
@@ -47,6 +48,8 @@ pub struct RegistrySettings {
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub public_base_url: String,
+    #[serde(default)]
+    pub trusted_login_proxies: Vec<String>,
     pub registries: BTreeMap<String, RegistrySettings>,
     pub connect_timeout_seconds: u64,
     pub download_timeout_seconds: u64,
@@ -61,6 +64,7 @@ impl Default for Settings {
             ("pypi", "https://pypi.org/simple/", "files.pythonhosted.org"),
             ("npm", "https://registry.npmjs.org/", "registry.npmjs.org"),
             ("cargo", "https://index.crates.io/", "static.crates.io"),
+            ("go", "https://proxy.golang.org/", "storage.googleapis.com"),
             ("debian", "https://deb.debian.org/debian/", "deb.debian.org"),
             (
                 "debian-security",
@@ -106,6 +110,7 @@ impl Default for Settings {
         .collect();
         Self {
             public_base_url: "http://localhost:8080".into(),
+            trusted_login_proxies: Vec::new(),
             registries,
             connect_timeout_seconds: 10,
             download_timeout_seconds: 600,
@@ -135,7 +140,7 @@ impl Settings {
     /// Add new mirrors to saved configurations without replacing existing settings.
     pub fn upgrade(&mut self) {
         let defaults = Self::default();
-        for kind in DISTROS {
+        for kind in REGISTRIES {
             self.registries
                 .entry(kind.into())
                 .or_insert_with(|| defaults.registries[kind].clone());
@@ -147,6 +152,15 @@ impl Settings {
         if base.path() != "/" {
             return Err(Error::bad(
                 "Public base URL must be an origin without a path",
+            ));
+        }
+        if self
+            .trusted_login_proxies
+            .iter()
+            .any(|entry| proxy_network(entry).is_none())
+        {
+            return Err(Error::bad(
+                "Trusted login proxies must be IP addresses or CIDR ranges",
             ));
         }
         if self.registries.len() != REGISTRIES.len()
@@ -213,6 +227,14 @@ impl Settings {
         }
         settings
     }
+}
+
+pub(crate) fn proxy_network(entry: &str) -> Option<ipnet::IpNet> {
+    entry
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ipnet::IpNet::from(ip.to_canonical()))
+        .or_else(|_| entry.parse())
+        .ok()
 }
 pub fn clients(settings: &Settings) -> Result<BTreeMap<String, Client>> {
     settings.validate()?;

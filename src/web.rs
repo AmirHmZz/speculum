@@ -87,7 +87,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/cargo/crates/{name}/{version}/download",
             get(registries::cargo::download),
-        );
+        )
+        .route("/go/{*path}", get(registries::go::resource));
     for kind in crate::config::DISTROS {
         mirrors = mirrors
             .route(&format!("/{kind}"), get(registries::distro::root))
@@ -147,16 +148,11 @@ async fn npm_file(
     method: Method,
     identity: Option<axum::Extension<auth::MirrorIdentity>>,
 ) -> crate::error::Result<Response> {
-    crate::cache::serve(
-        app,
-        "npm",
-        &id,
-        Some(&filename),
-        headers,
-        method,
-        identity.map(|identity| identity.0.0),
-    )
-    .await
+    let user_id = identity.map(|identity| identity.0.0);
+    if id == "-" {
+        return registries::npm::download(app, "files", &filename, headers, method, user_id).await;
+    }
+    registries::npm::serve_tarball(app, &id, &filename, headers, method, user_id).await
 }
 async fn health(State(app): State<Arc<App>>) -> StatusCode {
     if sqlx::query("SELECT 1").execute(&app.db).await.is_ok() {

@@ -41,6 +41,41 @@ struct Fixture {
     malformed: AtomicBool,
     seen_auth: AtomicBool,
     download_gate: std::sync::Mutex<Option<Arc<DownloadGate>>>,
+    overrides: std::sync::Mutex<BTreeMap<String, FixtureResponse>>,
+}
+
+#[derive(Clone)]
+struct FixtureResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: String,
+}
+
+impl Fixture {
+    fn respond(
+        &self,
+        path: &str,
+        status: u16,
+        headers: &[(&'static str, &str)],
+        body: impl Into<String>,
+    ) {
+        self.overrides.lock().unwrap().insert(
+            path.into(),
+            FixtureResponse {
+                status: StatusCode::from_u16(status).unwrap(),
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            axum::http::HeaderName::from_static(name),
+                            value.parse().unwrap(),
+                        )
+                    })
+                    .collect(),
+                body: body.into(),
+            },
+        );
+    }
 }
 struct DownloadGate {
     entered: tokio::sync::Notify,
@@ -54,6 +89,37 @@ async fn fixture(State(state): State<Arc<Fixture>>, request: Request) -> Respons
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let path = request.uri().path();
+    let override_response = state.overrides.lock().unwrap().get(path).cloned();
+    if let Some(FixtureResponse {
+        status,
+        headers,
+        body,
+    }) = override_response
+    {
+        if let Some(etag) = headers.get("etag")
+            && request.headers().get("if-none-match") == Some(etag)
+        {
+            return StatusCode::NOT_MODIFIED.into_response();
+        }
+        return (
+            status,
+            headers,
+            if request.method() == "HEAD" {
+                String::new()
+            } else {
+                body
+            },
+        )
+            .into_response();
+    }
+    if path == "/audit-result" {
+        let method = request.method().to_string();
+        let content_type = request.headers().contains_key("content-type");
+        let body = axum::body::to_bytes(request.into_body(), 1024)
+            .await
+            .unwrap();
+        return axum::Json(json!({"method":method,"content_type":content_type,"body":String::from_utf8_lossy(&body)})).into_response();
+    }
     if path.starts_with("/files/") {
         if request.method() == "GET" {
             state.files.fetch_add(1, Ordering::SeqCst);
@@ -169,6 +235,7 @@ impl Harness {
             malformed: AtomicBool::new(false),
             seen_auth: AtomicBool::new(false),
             download_gate: std::sync::Mutex::new(None),
+            overrides: std::sync::Mutex::new(BTreeMap::new()),
         });
         let upstream_router = Router::new().fallback(fixture).with_state(upstream.clone());
         let upstream_task = tokio::spawn(
@@ -196,7 +263,12 @@ impl Harness {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let mut settings = app.snapshot().await.settings;
         settings.public_base_url = base.clone();
-        for (kind, path) in [("pypi", "simple"), ("npm", "npm"), ("cargo", "index")] {
+        for (kind, path) in [
+            ("pypi", "simple"),
+            ("npm", "npm"),
+            ("cargo", "index"),
+            ("go", "go-proxy"),
+        ] {
             let config = settings.registries.get_mut(kind).unwrap();
             config.upstream_url = format!("{}/{path}/", upstream.base);
             config.auth_required = auth_required;
@@ -260,6 +332,144 @@ impl Harness {
         (cookie, body["csrf_token"].as_str().unwrap().into())
     }
 }
+#[tokio::test]
+async fn go_module_proxy_caches_resources_and_requires_tokens() {
+    let h = Harness::new(true).await;
+    let module = "example.org/!module/v2";
+    let checksum = "sumdb/sum.golang.org";
+    let revision = r#"{"Version":"v2.1.0-beta.1","Time":"2026-01-01T00:00:00Z"}"#;
+    let entries = [
+        (format!("{module}/@v/list"), "v2.1.0-beta.1\n"),
+        (format!("{module}/@latest"), revision),
+        (format!("{module}/@v/main.info"), revision),
+        (format!("{module}/@v/v2.1.0-beta.1.info"), revision),
+        (
+            format!("{module}/@v/v2.1.0-beta.1.mod"),
+            "module example.org/Module/v2\n",
+        ),
+        (format!("{module}/@v/v2.1.0-beta.1.zip"), "module archive"),
+        (format!("{checksum}/supported"), ""),
+        (
+            format!("{checksum}/lookup/{module}@v2.1.0-beta.1"),
+            "signed lookup record",
+        ),
+        (
+            format!("{checksum}/tile/8/0/x001/003.p/2"),
+            "checksum tile bytes",
+        ),
+    ];
+    for (path, body) in &entries {
+        h.upstream
+            .respond(&format!("/go-proxy/{path}"), 200, &[], *body);
+    }
+    h.upstream.respond(
+        &format!("/go-proxy/{module}/@v/v2.1.0-beta.1.zip"),
+        302,
+        &[("location", "/redirected-go.zip")],
+        "",
+    );
+    h.upstream
+        .respond("/redirected-go.zip", 200, &[], "module archive");
+    let unavailable = format!("{module}/@v/v2.0.0");
+    for extension in ["info", "mod", "zip"] {
+        h.upstream.respond(
+            &format!("/go-proxy/{unavailable}.{extension}"),
+            410,
+            &[],
+            "",
+        );
+    }
+
+    let url = |path: &str| format!("{}/go/{path}", h.base);
+    let response = h.client.get(url(&entries[0].0)).send().await.unwrap();
+    assert_eq!(response.status(), 401);
+    assert_eq!(
+        response.headers()["www-authenticate"],
+        "Basic realm=\"Speculum\""
+    );
+    let (_, _, token, _) = onboard_portal_user(&h, "gopher").await;
+    let response = h
+        .client
+        .get(url(&entries[0].0))
+        .basic_auth("wrong-user", Some(&token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+
+    for offline in [false, true] {
+        h.upstream.offline.store(offline, Ordering::SeqCst);
+        if offline {
+            h.clock.0.fetch_add(301, Ordering::SeqCst);
+        }
+        for (path, body) in &entries {
+            let escaped = path.replace('!', "%21");
+            let response = h
+                .client
+                .get(url(&escaped))
+                .basic_auth("gopher", Some(&token))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{path}, offline: {offline}");
+            assert_eq!(response.text().await.unwrap(), *body);
+        }
+    }
+    assert!(!h.upstream.seen_auth.load(Ordering::SeqCst));
+    h.upstream.offline.store(false, Ordering::SeqCst);
+    for extension in ["info", "mod", "zip"] {
+        let response = h
+            .client
+            .get(url(&format!("{unavailable}.{extension}")))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 410);
+        assert!(
+            response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+    }
+
+    let (cookie, _) = h.login().await;
+    let summary: Value = h
+        .client
+        .get(format!("{}/api/admin/summary", h.base))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary["registries"]["go"]["packages"], 1);
+    assert_eq!(summary["registries"]["go"]["versions"], 1);
+    assert_eq!(summary["registries"]["go"]["files"], 2);
+    assert_eq!(summary["registries"]["go"]["hits"], 2);
+    let package: String = sqlx::query_scalar("SELECT name FROM packages WHERE registry='go'")
+        .fetch_one(&h.app.db)
+        .await
+        .unwrap();
+    assert_eq!(package, "example.org/Module/v2");
+
+    let mut settings = h.app.snapshot().await.settings;
+    settings.registries.get_mut("go").unwrap().enabled = false;
+    h.app.save_settings(settings).await.unwrap();
+    assert_eq!(
+        h.client
+            .get(url(&entries[0].0))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}
+
 #[tokio::test]
 async fn mirror_roots_redirect_without_trailing_slashes_and_preserve_authentication() {
     let h = Harness::new(false).await;
@@ -1283,6 +1493,7 @@ async fn settings_encryption_restart_single_instance_and_validation() {
     let app = App::open(dir.path()).await.unwrap();
     assert!(App::open(dir.path()).await.is_err());
     let mut settings = app.snapshot().await.settings;
+    settings.trusted_login_proxies = vec!["127.0.0.1".into(), "2001:db8::/64".into()];
     settings.registries.get_mut("pypi").unwrap().proxy = Some(speculum::config::ProxySettings {
         url: "socks5h://localhost:1080".into(),
         username: Some("proxy-user".into()),
@@ -1315,6 +1526,9 @@ async fn settings_encryption_restart_single_instance_and_validation() {
         .unwrap()
         .cache_lifetime_seconds = Some(0);
     assert!(app.save_settings(invalid).await.is_err());
+    let mut invalid = settings.clone();
+    invalid.trusted_login_proxies.push("not-a-network".into());
+    assert!(app.save_settings(invalid).await.is_err());
     assert_eq!(
         app.snapshot().await.settings.registries["npm"].cache_lifetime_seconds,
         Some(120)
@@ -1322,6 +1536,10 @@ async fn settings_encryption_restart_single_instance_and_validation() {
     app.db.close().await;
     drop(app);
     let reopened = App::open(dir.path()).await.unwrap();
+    assert_eq!(
+        reopened.snapshot().await.settings.trusted_login_proxies,
+        settings.trusted_login_proxies
+    );
     assert_eq!(
         reopened.snapshot().await.settings.registries["npm"].cache_lifetime_seconds,
         Some(120)
@@ -1394,13 +1612,6 @@ fn byte_ranges_and_normalized_names() {
         "some-package"
     );
     assert!(speculum::registries::pypi::normalize("../secret").is_err());
-    assert_eq!(
-        cache::sri_checksums(&format!(
-            "sha256-{}",
-            STANDARD.encode(Sha256::digest(b"demo"))
-        ))["sha256"],
-        format!("{:x}", Sha256::digest(b"demo"))
-    );
 }
 
 #[tokio::test]
@@ -1645,6 +1856,332 @@ async fn invalid_metadata_refresh_preserves_the_previous_valid_response() {
     h.upstream.malformed.store(true, Ordering::SeqCst);
     let refreshed = h.pypi().await;
     assert_eq!(initial, refreshed);
+}
+
+#[tokio::test]
+async fn redirected_pypi_metadata_keeps_its_base_and_replaces_changed_checksums() {
+    let mut h = Harness::new(false).await;
+    let project = "/simple/demo/";
+    let redirected = "/new/demo/";
+    let artifact = "/new/demo/demo-1.0.0.tar.gz";
+    h.upstream
+        .respond(project, 302, &[("location", redirected)], "");
+    let publish = |body: &str, etag: &str| {
+        h.upstream.respond(artifact, 200, &[], body);
+        h.upstream.respond(
+            redirected,
+            200,
+            &[("content-type", "application/json"), ("etag", etag)],
+            json!({"files": [{
+                "filename": "demo-1.0.0.tar.gz", "url": "demo-1.0.0.tar.gz",
+                "hashes": {"sha256": format!("{:x}", Sha256::digest(body))}
+            }]})
+            .to_string(),
+        );
+    };
+    publish("old body", "\"old\"");
+    let first = h.pypi().await;
+    let url = first["files"][0]["url"].as_str().unwrap();
+    let get = || h.client.get(url).send();
+    let previous = get().await.unwrap();
+    let etag = previous.headers()["etag"].clone();
+    assert_eq!(previous.text().await.unwrap(), "old body");
+
+    h.clock.0.fetch_add(301, Ordering::SeqCst);
+    assert_eq!(h.pypi().await, first);
+    let stored_source: String = sqlx::query_scalar("SELECT url FROM metadata_sources")
+        .fetch_one(&h.app.db)
+        .await
+        .unwrap();
+    assert_eq!(stored_source, format!("{}{redirected}", h.upstream.base));
+
+    publish("different replacement body", "\"new\"");
+    h.clock.0.fetch_add(301, Ordering::SeqCst);
+    let updated = h.pypi().await;
+    assert_eq!(updated["files"][0]["url"], url);
+    let response = h
+        .client
+        .get(url)
+        .header("if-none-match", etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "different replacement body");
+    let head = h
+        .client
+        .head(url)
+        .header("range", "bytes=1000-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["content-length"], "26");
+
+    h.clock.0.fetch_add(301, Ordering::SeqCst);
+    for invalid in ["[]", "\"invalid\"", "{\"files\":[{}]}"] {
+        h.upstream.respond(
+            redirected,
+            200,
+            &[("content-type", "application/json")],
+            invalid,
+        );
+        assert_eq!(h.pypi().await, updated);
+    }
+    let directory = std::mem::replace(&mut h._dir, tempfile::tempdir().unwrap());
+    for task in h.tasks.drain(..) {
+        task.abort();
+        let _ = task.await;
+    }
+    let clock = h.clock.clone();
+    drop(h);
+    let reopened = App::open_with_clock(directory.path(), clock).await.unwrap();
+    let response = tower::ServiceExt::oneshot(
+        speculum::router(reopened),
+        Request::builder()
+            .uri("/pypi/simple/demo/")
+            .header("accept", "application/vnd.pypi.simple.v1+json")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), updated);
+}
+
+#[tokio::test]
+async fn npm_files_package_refreshes_a_rejected_url_and_uses_strongest_alternatives() {
+    let h = Harness::new(false).await;
+    let old = "/fixture/expired.tgz";
+    let new = "/fixture/current.tgz";
+    let publish = |path: &str| {
+        let integrity = format!(
+            "sha256-{} sha384-{} sha384-{}",
+            STANDARD.encode(Sha256::digest(b"unrelated weaker expectation")),
+            STANDARD.encode(sha2::Sha384::digest(b"archive")),
+            STANDARD.encode(sha2::Sha384::digest(b"alternate")),
+        );
+        h.upstream.respond(
+            "/npm/files",
+            200,
+            &[("content-type", "application/json")],
+            json!({"versions":{"1.0.0":{"dist":{
+                "tarball":format!("{}{path}",h.upstream.base), "integrity":integrity
+            }}}})
+            .to_string(),
+        );
+    };
+    publish(old);
+    h.upstream.respond(old, 403, &[], "");
+    h.upstream.respond(new, 200, &[], "archive");
+    let metadata_url = format!("{}/npm/files", h.base);
+    let cached: Value = h
+        .client
+        .get(&metadata_url)
+        .header("accept", "application/vnd.npm.install-v1+json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let internal = cached["versions"]["1.0.0"]["dist"]["tarball"]
+        .as_str()
+        .unwrap();
+    publish(new);
+    let standard = format!("{}/npm/files/-/files-1.0.0.tgz", h.base);
+    let response = h.client.get(&standard).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "archive");
+    let stats: i64 = sqlx::query_scalar("SELECT requests FROM packages WHERE name='files'")
+        .fetch_one(&h.app.db)
+        .await
+        .unwrap();
+    assert_eq!(stats, 1);
+
+    h.clock.0.fetch_add(301, Ordering::SeqCst);
+    h.upstream.respond(
+        "/npm/files",
+        200,
+        &[("content-type", "application/json")],
+        "{}",
+    );
+    let stale: Value = h
+        .client
+        .get(metadata_url)
+        .header("accept", "application/vnd.npm.install-v1+json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stale, cached);
+    h.upstream.offline.store(true, Ordering::SeqCst);
+    assert_eq!(
+        h.client
+            .get(internal)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "archive"
+    );
+}
+
+#[tokio::test]
+async fn incomplete_or_encoded_downloads_do_not_publish_and_audit_follows_redirect_semantics() {
+    let h = Harness::new(false).await;
+    let package = "/npm/demo";
+    let file = "/archive.tgz";
+    h.upstream.respond(
+        package,
+        200,
+        &[("content-type", "application/json")],
+        json!({"versions":{"1.0.0":{"dist":{"tarball":format!("{}{file}",h.upstream.base)}}}})
+            .to_string(),
+    );
+    let url = format!("{}/npm/demo/-/demo-1.0.0.tgz", h.base);
+    for (status, headers) in [
+        (206, vec![("content-range", "bytes 0-6/10")]),
+        (200, vec![("content-encoding", "gzip")]),
+    ] {
+        h.upstream.respond(file, status, &headers, "partial");
+        assert_eq!(h.client.get(&url).send().await.unwrap().status(), 502);
+    }
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE downloaded_at IS NOT NULL")
+            .fetch_one(&h.app.db)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    let audit = "/npm/-/npm/v1/security/advisories/bulk";
+    for (status, expectation) in [
+        (303, json!({"method":"GET","content_type":false,"body":""})),
+        (
+            307,
+            json!({"method":"POST","content_type":true,"body":"{}"}),
+        ),
+        (
+            308,
+            json!({"method":"POST","content_type":true,"body":"{}"}),
+        ),
+    ] {
+        h.upstream
+            .respond(audit, status, &[("location", "/audit-result")], "");
+        let result: Value = h
+            .client
+            .post(format!("{}{audit}", h.base))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result, expectation);
+    }
+}
+
+#[tokio::test]
+async fn cold_download_takes_a_read_lease_before_queued_eviction() {
+    let h = Harness::new(false).await;
+    let document = h.pypi().await;
+    let url = document["files"][0]["url"].as_str().unwrap();
+    let id = url.rsplit('/').nth(1).unwrap();
+    let gate = Arc::new(DownloadGate {
+        entered: Default::default(),
+        release: Default::default(),
+    });
+    *h.upstream.download_gate.lock().unwrap() = Some(gate.clone());
+    let request = tokio::spawn(h.client.get(url).send());
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let evict = cache::evict(&h.app, id, false);
+    tokio::pin!(evict);
+    assert!(futures_util::poll!(&mut evict).is_pending());
+    gate.release.notify_one();
+    let (body, eviction) = tokio::join!(
+        async {
+            let response = request.await.unwrap().unwrap();
+            assert_eq!(response.status(), 200);
+            response.text().await.unwrap()
+        },
+        evict
+    );
+    assert_eq!(body, "fixture archive");
+    assert!(eviction.unwrap());
+}
+
+#[tokio::test]
+async fn login_throttling_uses_forwarding_only_for_configured_proxies() {
+    let h = Harness::new(false).await;
+    let login = |client_ip: &str| {
+        h.client
+            .post(format!("{}/api/login", h.base))
+            .header("x-forwarded-for", client_ip)
+            .json(&json!({"username":"missing","password":"invalid"}))
+            .send()
+    };
+    for index in 1..=10 {
+        assert_eq!(
+            login(&format!("192.0.2.{index}")).await.unwrap().status(),
+            401
+        );
+    }
+    assert_eq!(login("192.0.2.11").await.unwrap().status(), 429);
+    let (cookie, csrf) = h.login().await;
+    let settings_url = format!("{}/api/admin/settings", h.base);
+    let mut settings: Value = h
+        .client
+        .get(&settings_url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settings["trusted_login_proxies"], json!([]));
+    settings["trusted_login_proxies"] = json!(["127.0.0.1", "10.20.0.0/16"]);
+    assert_eq!(
+        h.client
+            .put(settings_url)
+            .header("cookie", cookie)
+            .header("x-csrf-token", csrf)
+            .json(&settings)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    for _ in 0..10 {
+        assert_eq!(
+            login("198.51.100.5, 192.0.2.1, 10.20.0.2")
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    assert_eq!(
+        login("198.51.100.9, 192.0.2.1, 10.20.0.2")
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+    assert_eq!(login("192.0.2.2, 10.20.0.2").await.unwrap().status(), 401);
+    assert_eq!(login("192.0.2.3, invalid-hop").await.unwrap().status(), 429);
 }
 
 #[tokio::test]
@@ -1984,6 +2521,7 @@ async fn dashboard_reads_share_global_inventory_and_keep_mutations_admin_only() 
     assert_eq!(summary["total"]["stored_bytes"], 45);
     assert_eq!(summary["total"]["files"], 3);
     assert_eq!(summary["registries"]["debian"]["files"], 2);
+    assert_eq!(summary["registries"]["debian"]["versions"], 0);
     let packages = shared_read(&h, &admin, users, "/packages").await;
     assert_eq!(packages["total"], 4);
     let items = packages["items"].as_array().unwrap();

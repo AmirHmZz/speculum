@@ -1360,6 +1360,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "httpdate",
+ "ipnet",
  "mime_guess",
  "percent-encoding",
  "reqwest",

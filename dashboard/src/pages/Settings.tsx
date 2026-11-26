@@ -2,7 +2,6 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { Check, LockKeyhole, Save } from 'lucide-react'
 import {
   api,
-  labels,
   registries,
   put,
   type Registry,
@@ -12,6 +11,7 @@ import {
 } from '../api'
 import { Button } from '../components/ui/button'
 import { NumberField } from '../components/number-field'
+import { RegistrySelect } from '../components/registry-select'
 import { Input } from '../components/ui/input'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card'
 import { PasswordForm } from '../auth-ui'
@@ -23,12 +23,16 @@ export function SettingsPage({
 }) {
   const resource = useData<Settings>('/settings')
   const [settings, setSettings] = useState<Settings>()
+  const [proxyText, setProxyText] = useState('')
   const [tab, setTab] = useState<Registry>('pypi')
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(false)
   const [busy, setBusy] = useState(false)
   useEffect(() => {
-    if (resource.data) setSettings(resource.data)
+    if (resource.data) {
+      setSettings(resource.data)
+      setProxyText(resource.data.trusted_login_proxies.join(', '))
+    }
   }, [resource.data])
   function update<Key extends keyof Settings>(key: Key, value: Settings[Key]) {
     setSettings((previous) => (previous ? { ...previous, [key]: value } : previous))
@@ -46,9 +50,11 @@ export function SettingsPage({
     if (!settings) return
     setBusy(true)
     setError('')
+    let persisted = false
     try {
       const payload = {
         ...settings,
+        trusted_login_proxies: proxyText.split(',').map((entry) => entry.trim()).filter(Boolean),
         registries: Object.fromEntries(
           registries.map((kind) => [
             kind,
@@ -61,11 +67,16 @@ export function SettingsPage({
         ),
       }
       await api('/settings', put(payload))
+      persisted = true
       const refreshed = await api<Settings>('/settings')
       setSettings(refreshed)
+      setProxyText(refreshed.trusted_login_proxies.join(', '))
       setSaved(true)
     } catch (error) {
-      setError((error as Error).message)
+      const message = (error as Error).message
+      setError(persisted
+        ? `Settings saved, but the dashboard could not reload them. ${message}`
+        : message)
     } finally {
       setBusy(false)
     }
@@ -92,6 +103,7 @@ export function SettingsPage({
             Settings saved.
           </div>
         )}
+        <fieldset disabled={busy} className="m-0 min-w-0 border-0 p-0">
         <Card className="settings-card">
           <CardHeader>
             <CardTitle>Public address</CardTitle>
@@ -113,27 +125,13 @@ export function SettingsPage({
             </Field>
           </CardContent>
         </Card>
-        <div className="tabs" role="tablist" aria-label="Registry settings">
-          {registries.map((kind) => (
-            <button
-              role="tab"
-              aria-selected={tab === kind}
-              key={kind}
-              type="button"
-              className={tab === kind ? 'selected' : ''}
-              onClick={() => setTab(kind)}
-            >
-              <span className={`registry-tag ${kind}`}>{kind}</span>
-              {labels[kind]}
-            </button>
-          ))}
-        </div>
         <Card className="settings-card">
-          <CardHeader>
-            <CardTitle>{labels[tab]} registry</CardTitle>
-            <CardDescription>
-              Configure access, upstream connectivity, and cache retention.
-            </CardDescription>
+          <CardHeader className="settings-registry-heading">
+            <div>
+              <CardTitle>Registry settings</CardTitle>
+              <CardDescription>Configure access, upstream connectivity, and cache retention.</CardDescription>
+            </div>
+            <RegistrySelect value={tab} onValueChange={(kind) => setTab(kind as Registry)} allowAll={false} />
           </CardHeader>
           <CardContent className="form">
             <Toggle
@@ -250,6 +248,18 @@ export function SettingsPage({
             <CardDescription>Listener IP and port are configured at startup.</CardDescription>
           </CardHeader>
           <CardContent className="two-columns">
+            <Field
+              label="Trusted login proxies"
+              hint="Comma-separated proxy IP addresses or CIDR ranges. Leave empty to use the direct connection address."
+            >
+              <Input
+                value={proxyText}
+                onChange={(event) => {
+                  setProxyText(event.target.value)
+                  setSaved(false)
+                }}
+              />
+            </Field>
             {(
               [
                 ['connect_timeout_seconds', 'Connection timeout (seconds)', 1],
@@ -279,6 +289,7 @@ export function SettingsPage({
             ))}
           </CardContent>
         </Card>
+        </fieldset>
       </form>
       <Card className="settings-card">
         <CardHeader>

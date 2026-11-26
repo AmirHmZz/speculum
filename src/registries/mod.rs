@@ -2,6 +2,7 @@ pub mod apk;
 pub mod apt;
 pub mod cargo;
 pub mod distro;
+pub mod go;
 pub mod npm;
 pub mod pypi;
 use crate::{App, cache, error::Result};

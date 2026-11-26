@@ -277,8 +277,9 @@ pub async fn mirror_guard(
         .get("authorization")
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
+    let basic_auth = matches!(kind, "pypi" | "go") || crate::config::is_distro(kind);
     let identity = if let Some(encoded) = authorization.strip_prefix("Basic ") {
-        if (kind == "pypi" || crate::config::is_distro(kind)) && encoded.len() <= 1024 {
+        if basic_auth && encoded.len() <= 1024 {
             if let Ok(bytes) = STANDARD.decode(encoded) {
                 if let Ok(credentials) = String::from_utf8(bytes) {
                     if let Some((username, token)) = credentials.split_once(':') {
@@ -314,7 +315,11 @@ pub async fn mirror_guard(
         }
         next.run(request).await
     } else {
-        let mut response = Error::unauthorized().into_response();
+        let mut response = if kind == "go" {
+            (StatusCode::UNAUTHORIZED, "Authentication required").into_response()
+        } else {
+            Error::unauthorized().into_response()
+        };
         response.headers_mut().insert(
             "www-authenticate",
             if kind == "cargo" {
@@ -324,7 +329,7 @@ pub async fn mirror_guard(
                 )
                 .parse()
                 .unwrap()
-            } else if kind == "pypi" || crate::config::is_distro(kind) {
+            } else if basic_auth {
                 "Basic realm=\"Speculum\"".parse().unwrap()
             } else {
                 "Bearer realm=\"Speculum\"".parse().unwrap()
@@ -363,9 +368,38 @@ pub struct Login {
     pub username: String,
     pub password: String,
 }
-fn throttle(app: &App, peer: SocketAddr, role: Option<Role>) -> Result<String> {
+fn login_ip(peer: std::net::IpAddr, headers: &HeaderMap, proxies: &[String]) -> std::net::IpAddr {
+    let peer = peer.to_canonical();
+    let networks: Vec<_> = proxies
+        .iter()
+        .filter_map(|entry| crate::config::proxy_network(entry))
+        .collect();
+    let trusted = |ip: std::net::IpAddr| networks.iter().any(|network| network.contains(&ip));
+    if !trusted(peer) {
+        return peer;
+    }
+    let mut chain = Vec::new();
+    for value in headers.get_all("x-forwarded-for") {
+        let Ok(value) = value.to_str() else {
+            return peer;
+        };
+        for hop in value.split(',') {
+            let Ok(ip) = hop.trim().parse::<std::net::IpAddr>() else {
+                return peer;
+            };
+            chain.push(ip.to_canonical());
+        }
+    }
+    chain
+        .into_iter()
+        .rev()
+        .find(|ip| !trusted(*ip))
+        .unwrap_or(peer)
+}
+
+fn throttle(app: &App, ip: std::net::IpAddr, role: Option<Role>) -> Result<String> {
     let now = app.now();
-    let key = format!("{}:{}", role.map_or("/api/login", Role::path), peer.ip());
+    let key = format!("{}:{ip}", role.map_or("/api/login", Role::path));
     let mut attempts = app.login_attempts.lock().unwrap();
     attempts.retain(|_, (_, start)| now.saturating_sub(*start) < 300);
     let entry = attempts.entry(key.clone()).or_insert((0, now));
@@ -381,10 +415,16 @@ fn throttle(app: &App, peer: SocketAddr, role: Option<Role>) -> Result<String> {
 async fn sign_in(
     app: Arc<App>,
     peer: SocketAddr,
+    headers: HeaderMap,
     input: Login,
     role: Option<Role>,
 ) -> Result<Response> {
-    let key = throttle(&app, peer, role)?;
+    let ip = login_ip(
+        peer.ip(),
+        &headers,
+        &app.snapshot().await.settings.trusted_login_proxies,
+    );
+    let key = throttle(&app, ip, role)?;
     let rows = match role {
         Some(Role::Admin) => sqlx::query("SELECT NULL AS user_id,username,password_hash,must_change_password FROM admin WHERE id=1 AND username=?").bind(&input.username).fetch_all(&app.db).await?,
         Some(Role::User) => sqlx::query("SELECT id AS user_id,username,password_hash,must_change_password FROM users WHERE username=? AND enabled=1").bind(&input.username).fetch_all(&app.db).await?,
@@ -444,23 +484,26 @@ async fn sign_in(
 pub async fn login(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(input): Json<Login>,
 ) -> Result<Response> {
-    sign_in(app, peer, input, Some(Role::Admin)).await
+    sign_in(app, peer, headers, input, Some(Role::Admin)).await
 }
 pub async fn user_login(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(input): Json<Login>,
 ) -> Result<Response> {
-    sign_in(app, peer, input, Some(Role::User)).await
+    sign_in(app, peer, headers, input, Some(Role::User)).await
 }
 pub async fn dashboard_login(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(input): Json<Login>,
 ) -> Result<Response> {
-    sign_in(app, peer, input, None).await
+    sign_in(app, peer, headers, input, None).await
 }
 pub async fn me(Extension(session): Extension<DashboardSession>) -> Json<Value> {
     Json(session_json(&session))

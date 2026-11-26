@@ -1,15 +1,16 @@
-export const registries = ['pypi', 'npm', 'cargo', 'debian', 'debian-security', 'ubuntu', 'ubuntu-security', 'ubuntu-ports', 'alpine'] as const
+export const registries = ['pypi', 'npm', 'cargo', 'go', 'debian', 'debian-security', 'ubuntu', 'ubuntu-security', 'ubuntu-ports', 'alpine'] as const
 export type Registry = (typeof registries)[number]
 export const labels: Record<Registry, string> = {
-  pypi: 'Python', npm: 'JavaScript', cargo: 'Rust', debian: 'Debian',
+  pypi: 'Python', npm: 'JavaScript', cargo: 'Rust', go: 'Go', debian: 'Debian',
   'debian-security': 'Debian security', ubuntu: 'Ubuntu', 'ubuntu-security': 'Ubuntu security',
   'ubuntu-ports': 'Ubuntu ports', alpine: 'Alpine',
 }
-export const isDistro = (kind: Registry) => kind !== 'pypi' && kind !== 'npm' && kind !== 'cargo'
 const languageRegistries: Partial<Record<Registry, { icon: string; description: string }>> = {
   pypi: { icon: 'Py', description: 'PyPI' }, npm: { icon: 'JS', description: 'npm registry' },
   cargo: { icon: 'Rs', description: 'crates.io' },
+  go: { icon: 'Go', description: 'Go module proxy' },
 }
+export const isDistro = (kind: Registry) => !languageRegistries[kind]
 export const registryIcon = (kind: Registry) => languageRegistries[kind]?.icon ?? (kind === 'alpine' ? 'Apk' : 'Apt')
 export const registryDescription = (kind: Registry) => languageRegistries[kind]?.description ?? (kind === 'alpine' ? 'APK repository' : 'APT repository')
 export interface ProxyConfig {
@@ -28,6 +29,7 @@ export interface RegistryConfig {
 }
 export interface Settings {
   public_base_url: string
+  trusted_login_proxies: string[]
   registries: Record<Registry, RegistryConfig>
   connect_timeout_seconds: number
   download_timeout_seconds: number

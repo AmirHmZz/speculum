@@ -124,6 +124,7 @@ impl App {
             Settings::default()
         };
         settings.upgrade();
+        crate::cache::startup(&db, dir).await?;
         crate::registries::distro::startup(&db, dir).await?;
         let clients = clients(&settings).map_err(|e| anyhow::anyhow!(e.1))?;
         if sqlx::query("SELECT id FROM admin")

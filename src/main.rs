@@ -1,7 +1,7 @@
 use speculum::{App, auth, cache};
 use std::{
     io::Read,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
 };
@@ -16,12 +16,12 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "healthcheck") {
-        let port = std::env::var("SPECULUM_LISTEN_PORT").unwrap_or_else(|_| "8080".into());
+        let address = healthcheck_address(listen_address()?);
         reqwest::Client::builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(5))
             .build()?
-            .get(format!("http://127.0.0.1:{port}/healthz"))
+            .get(format!("http://{address}/healthz"))
             .send()
             .await?
             .error_for_status()?;
@@ -54,13 +54,7 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("Usage: speculum [healthcheck | admin reset-password]");
     }
     let app = App::open(Path::new("data")).await?;
-    let ip: IpAddr = std::env::var("SPECULUM_LISTEN_IP")
-        .unwrap_or_else(|_| "0.0.0.0".into())
-        .parse()?;
-    let port: u16 = std::env::var("SPECULUM_LISTEN_PORT")
-        .unwrap_or_else(|_| "8080".into())
-        .parse()?;
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, port)).await?;
+    let listener = tokio::net::TcpListener::bind(listen_address()?).await?;
     tracing::info!(address=%listener.local_addr()?,"Speculum listening");
     let cleanup = tokio::spawn(cleanup_loop(app.clone()));
     axum::serve(
@@ -76,6 +70,22 @@ async fn main() -> anyhow::Result<()> {
     app.db.close().await;
     Ok(())
 }
+
+fn listen_address() -> anyhow::Result<SocketAddr> {
+    let ip = std::env::var("SPECULUM_LISTEN_IP").unwrap_or_else(|_| "0.0.0.0".into());
+    let port = std::env::var("SPECULUM_LISTEN_PORT").unwrap_or_else(|_| "8080".into());
+    Ok(SocketAddr::new(ip.parse()?, port.parse()?))
+}
+
+fn healthcheck_address(address: SocketAddr) -> SocketAddr {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    SocketAddr::new(ip, address.port())
+}
+
 async fn cleanup_loop(app: Arc<App>) {
     loop {
         if let Err(error) = cache::cleanup(&app).await {
@@ -96,5 +106,25 @@ async fn shutdown() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::healthcheck_address;
+
+    #[test]
+    fn healthcheck_uses_configured_address_and_family() {
+        for (bind, probe) in [
+            ("0.0.0.0:9000", "127.0.0.1:9000"),
+            ("192.0.2.12:8080", "192.0.2.12:8080"),
+            ("[::]:9001", "[::1]:9001"),
+            ("[::1]:8080", "[::1]:8080"),
+        ] {
+            assert_eq!(
+                healthcheck_address(bind.parse().unwrap()).to_string(),
+                probe
+            );
+        }
     }
 }

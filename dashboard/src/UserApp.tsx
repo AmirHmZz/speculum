@@ -1,13 +1,9 @@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './components/ui/table'
 import { useEffect, useState, type FormEvent } from 'react'
 import {
-  ChevronRight,
   KeyRound,
   LayoutDashboard,
-  LogOut,
-  Moon,
   Plus,
-  Sun,
   Trash2,
   UserRound,
   Package,
@@ -18,9 +14,10 @@ import {
   setCsrf,
   type DashboardSession,
   type UserToken,
+  type Registry,
 } from './api'
 import { Login, PasswordForm, PasswordGate } from './auth-ui'
-import { BrandIcon } from './components/brand-icon'
+import { DashboardShell } from './components/dashboard-shell'
 import { Button } from './components/ui/button'
 import { Input } from './components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from './components/ui/card'
@@ -49,16 +46,12 @@ export function UserApp() {
   const [session, setSession] = useState<DashboardSession | null>(null)
   const [checking, setChecking] = useState(true)
   const [view, setView] = useState<View>('overview')
-  const [dark, setDark] = useState(() => localStorage.getItem('theme') === 'dark')
+  const [packageRegistry, setPackageRegistry] = useState<Registry | ''>('')
   const [error, setError] = useState('')
   function acceptSession(session: DashboardSession) {
     setSession(session)
     setCsrf(session.csrf_token, 'user')
   }
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', dark)
-    localStorage.setItem('theme', dark ? 'dark' : 'light')
-  }, [dark])
   useEffect(() => {
     userApi<DashboardSession>('/session')
       .then(acceptSession)
@@ -82,97 +75,48 @@ export function UserApp() {
     return <PasswordGate role="user" onChanged={acceptSession} onLogout={logout} />
   return (
     <ConfirmProvider>
-      <div className="shell">
-        <aside className="sidebar">
-          <a className="brand" href="/account">
-            <span className="brand-icon">
-              <BrandIcon size={21} />
-            </span>
-            <span>
-              speculum
-            </span>
-          </a>
-          <div className="nav-label">WORKSPACE</div>
-          <nav>
-            {(Object.keys(pages) as View[]).map((key) => {
-              const Icon = pages[key].icon
-              return (
-                <button
-                  key={key}
-                  className={`nav-item ${view === key ? 'active' : ''}`}
-                  onClick={() => setView(key)}
-                >
-                  <Icon size={18} />
-                  {pages[key].label}
-                  {view === key && <ChevronRight size={14} className="nav-arrow" />}
-                </button>
-              )
-            })}
-          </nav>
-          <div className="sidebar-bottom">
-            <div className="admin-profile">
-              <span className="avatar">{session.username.slice(0, 1).toUpperCase()}</span>
-              <span>
-                <strong>{session.username}</strong>
-                <small>Mirror user</small>
-              </span>
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label="Sign out"
-                onClick={() => logout().catch((error: Error) => setError(error.message))}
-              >
-                <LogOut />
-              </Button>
+      <DashboardShell
+        home="/account"
+        username={session.username}
+        role="Mirror user"
+        pages={pages}
+        view={view}
+        onNavigate={(page) => {
+          setPackageRegistry('')
+          setView(page)
+        }}
+        onLogout={() => logout().catch((error: Error) => setError(error.message))}
+      >
+        <ErrorMessage message={error} />
+        {view === 'overview' && <Overview role="user" username={session.username} onPackages={(registry) => {
+            setPackageRegistry(registry ?? '')
+            setView('packages')
+            window.scrollTo(0, 0)
+          }} />}
+        {view === 'packages' && <Packages role="user" key={packageRegistry} initialRegistry={packageRegistry} />}
+        {view === 'tokens' && <UserTokens />}
+        {view === 'account' && (
+          <>
+            <div className="page-heading">
+              <div>
+                <h1>Account</h1>
+                <p>Signed in as {session.username}.</p>
+              </div>
             </div>
-          </div>
-        </aside>
-        <main className="main">
-          <header className="topbar">
-            <span>
-              Workspace <ChevronRight size={13} />
-              <strong>{pages[view].label}</strong>
-            </span>
-            <div className="topbar-actions">
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label={dark ? 'Use light theme' : 'Use dark theme'}
-                onClick={() => setDark(!dark)}
-              >
-                {dark ? <Sun /> : <Moon />}
-              </Button>
-            </div>
-          </header>
-          <div className="content">
-            <ErrorMessage message={error} />
-            {view === 'overview' && <Overview role="user" username={session.username} onPackages={() => setView('packages')} />}
-            {view === 'packages' && <Packages role="user" />}
-            {view === 'tokens' && <UserTokens />}
-            {view === 'account' && (
-              <>
-                <div className="page-heading">
-                  <div>
-                    <h1>Account</h1>
-                    <p>Signed in as {session.username}.</p>
-                  </div>
-                </div>
-                <Card className="settings-card">
-                  <CardHeader>
-                    <CardTitle>Change password</CardTitle>
-                    <CardDescription>
-                      This changes dashboard access. Your package tokens stay valid.
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent>
-                    <PasswordForm role="user" onChanged={acceptSession} />
-                  </CardContent>
-                </Card>
-              </>
-            )}
-          </div>
-        </main>
-      </div>
+            <Card className="settings-card">
+              <CardHeader>
+                <CardTitle>Change password</CardTitle>
+                <CardDescription>
+                  This changes dashboard access. Your package tokens stay valid.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <PasswordForm role="user" onChanged={acceptSession} />
+              </CardContent>
+            </Card>
+          </>
+        )}
+      </DashboardShell>
     </ConfirmProvider>
   )
 }
@@ -292,7 +236,7 @@ function UserTokens() {
         description={
           issued
             ? 'Copy this token now. It cannot be displayed again.'
-            : 'Use the token as the password for Python, APT, or APK clients, or as the registry token for JavaScript and Cargo clients.'
+            : 'Use the token as the password for Python, Go, APT, or APK clients, or as the registry token for JavaScript and Cargo clients.'
         }
       >
         {issued ? (

@@ -1,6 +1,6 @@
 # Speculum
 
-A self-hosted, on-demand package mirror for **PyPI, npm, crates.io, Debian, Ubuntu, and Alpine**, with a
+A self-hosted, on-demand package mirror for **PyPI, npm, crates.io, Go modules, Debian, Ubuntu, and Alpine**, with a
 React/shadcn admin and user dashboards embedded in a single Rust service. Speculum listens
 on HTTP; place your own TLS-terminating reverse proxy in front of it.
 
@@ -27,6 +27,14 @@ Compose does not publish any ports to the host. Attach your reverse proxy to the
 same Docker network and forward to `http://speculum:8080`, preserving the request
 path. Preserve all registry, distro, and `/api/` prefixes. Allow enough request time
 for a cold large artifact: it is downloaded completely before being served.
+
+In admin **Settings → Service behavior**, enter the reverse proxy's IP address or
+CIDR under **Trusted login proxies** to apply login throttling per client. At the
+network boundary, configure the proxy to overwrite any incoming `X-Forwarded-For`
+with the connecting client's address. List only proxy addresses you control. For
+multiple trusted proxy hops, list each hop and configure internal proxies to append
+their immediate peer to the chain. With an empty list, Speculum uses the direct
+connection address for throttling.
 
 The named `speculum-data` volume stores configuration, users, sessions, statistics,
 metadata, artifacts, and `secret.key`. Runtime settings are edited through the
@@ -269,6 +277,30 @@ URL and authentication flag. Index entries and crate files are protected when
 Cargo authentication is enabled. Only the sparse index is supported. Git/path
 dependencies and package publishing are outside the mirror's scope.
 
+### Go modules
+
+Point the Go toolchain at Speculum's module proxy:
+
+```sh
+go env -w GOPROXY=https://mirror.example.com/go/
+```
+
+For a protected mirror, use HTTPS and add the mirror username and token to
+`~/.netrc` on Unix-like systems or `%USERPROFILE%\_netrc` on Windows. Go also
+accepts a credential file selected with `NETRC`.
+
+```netrc
+machine mirror.example.com
+login <username>
+password <token>
+```
+
+The default upstream is `https://proxy.golang.org/`. Speculum caches module
+version lists and metadata, `.mod` files, and ZIP archives on demand. It relays
+`sum.golang.org` requests through the configured Go upstream when that upstream
+supports checksum proxying. Go continues verifying modules using `go.sum` and
+its checksum database. Run `go env -u GOPROXY` to restore Go's default proxy configuration.
+
 ### Debian and Ubuntu · APT
 
 The archive roots are `/debian/`, `/debian-security/`, `/ubuntu/`,
@@ -365,14 +397,14 @@ No repository crawl, full synchronization, or snapshot is performed.
 New mirror settings and the additive distro cache table are populated at startup
 without resetting existing users, tokens, settings, or cached artifacts. TLS
 continues to terminate at your existing reverse proxy.
-Keep a pre-upgrade volume backup for rollback: older binaries that recognize
-only PyPI/npm/Cargo cannot read the expanded mirror settings.
+A rollback to a binary that predates Go support requires a pre-upgrade volume backup.
 
 ## Cache and proxy behavior
 
 - Metadata requests never prefetch package archives. Clients resolve normal
-  dependencies, and each requested wheel, sdist, tarball, or crate is cached
-  independently. Python metadata sidecars are downloaded only when requested.
+  dependencies, and each requested artifact is cached independently, including
+  Go module manifests and ZIP files. Python metadata sidecars are downloaded
+  only when requested.
 - Concurrent requests for an artifact share one upstream download. Downloads
   stream to disk, verify advertised SHA-256/SHA-512/SHA-1 checksums, and become
   visible only after completion. No full archive is buffered in memory.
@@ -403,7 +435,7 @@ only PyPI/npm/Cargo cannot read the expanded mirror settings.
 
 Overview and package pages show persistent lifetime request/hit/miss/download/
 failure and bandwidth totals. HEAD requests do not count as file downloads.
-PyPI/npm/Cargo index metadata requests do not count as file downloads; Python
+PyPI, npm, Cargo, and Go metadata requests do not count as file downloads; Python
 sidecars and distro repository file GETs do. Upstream traffic includes bytes
 received during failed downloads. Client traffic counts file bytes emitted by
 the response stream; it is not an acknowledgement of client receipt. Storage
@@ -417,8 +449,9 @@ it is created. Dashboard mutations require CSRF tokens. Temporary passwords must
 be changed before accessing dashboard features. Both session lifetimes are configurable,
 defaulting to 12 hours. Proxy secrets are encrypted with the persisted
 data-volume key, masked in settings responses, and never logged. Back up that
-key together with the database. Ten failed login attempts per dashboard role from one direct
-peer IP block login for five minutes; forwarded client-IP headers are not trusted.
+key together with the database. Ten failed login attempts on one login route from
+one client IP block login on that route for five minutes. Speculum uses the direct peer IP by
+default and accepts forwarded client addresses from configured trusted proxies.
 Dashboard session cookies are HttpOnly/SameSite and Secure when the public URL uses
 HTTPS. All public URLs come from the explicit setting rather than forwarded headers.
 
