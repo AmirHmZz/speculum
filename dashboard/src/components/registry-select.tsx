@@ -37,8 +37,7 @@ export function RegistrySelect({
         {registries.map((kind) => (
           <SelectItem key={kind} value={kind}>
             <span
-              className="registry-select-dot size-2 shrink-0 rounded-full"
-              data-registry={kind}
+              className={`registry-select-dot size-2 shrink-0 rounded-full ${kind}`}
               aria-hidden="true"
             />
             {labels[kind]}

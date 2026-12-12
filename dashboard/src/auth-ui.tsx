@@ -13,7 +13,6 @@ export function Login() {
   const [busy, setBusy] = useState(false)
   useEffect(() => {
     window.history.replaceState(null, '', '/login')
-    document.documentElement.classList.toggle('dark', localStorage.getItem('theme') === 'dark')
   }, [])
   async function submit(event: FormEvent) {
     event.preventDefault()

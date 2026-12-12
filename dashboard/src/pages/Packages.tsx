@@ -1,10 +1,14 @@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../components/ui/table'
 import {
+  ArrowDownToLine,
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  HardDrive,
   Package as PackageIcon,
+  RefreshCw,
   Search,
+  Send,
   Trash2,
 } from 'lucide-react'
 import { useState } from 'react'
@@ -46,9 +50,10 @@ export function Packages({ role = 'admin', initialRegistry = '' }: {
       <div className="page-heading">
         <div>
           <h1>Packages</h1>
-            <p>Search mirrored packages and inspect their cached files.</p>
+          <p>Search mirrored packages and inspect their cached files.</p>
         </div>
         <Button variant="outline" onClick={() => setRevision(revision + 1)}>
+          <RefreshCw className={data.loading ? 'animate-spin' : undefined} />
           Refresh
         </Button>
       </div>
@@ -153,7 +158,7 @@ export function Packages({ role = 'admin', initialRegistry = '' }: {
             Remove stored files and metadata. Historical traffic statistics are preserved. Requested
             packages will be downloaded again.
           </p>
-          <div className="flex flex-wrap gap-3">
+          <div className="cache-grid">
             {registries.map((kind) => (
               <Button
                 key={kind}
@@ -171,7 +176,7 @@ export function Packages({ role = 'admin', initialRegistry = '' }: {
                 }
               >
                 <Trash2 />
-                Clear {kind}
+                Clear {labels[kind]}
               </Button>
             ))}
           </div>
@@ -217,28 +222,32 @@ function PackageDetails({ id, onBack, role }: { id: string; onBack: () => void; 
         </Button>}
       </div>
       <ErrorMessage message={result.error} />
-      <div className="stats-grid">
+      <Card className="stats-grid">
         <Stat
           label="Stored files"
+          icon={<HardDrive size={17} />}
           value={number(item.files)}
           detail={isDistro(item.registry) ? bytes(item.stored_bytes) : `${item.versions} versions · ${bytes(item.stored_bytes)}`}
         />
         <Stat
           label="Download requests"
+          icon={<ArrowDownToLine size={17} />}
           value={number(item.requests)}
-          detail={`${item.hits} hits · ${item.misses} misses`}
+          detail={`${number(item.hits)} hits · ${number(item.misses)} misses`}
         />
         <Stat
           label="Upstream traffic"
+          icon={<RefreshCw size={17} />}
           value={bytes(item.upstream_bytes)}
-          detail={`${item.upstream_downloads} upstream downloads`}
+          detail={`${number(item.upstream_downloads)} upstream downloads`}
         />
         <Stat
           label="Client traffic"
+          icon={<Send size={17} />}
           value={bytes(item.client_bytes)}
-          detail={`${item.failures} failed downloads`}
+          detail={`${number(item.failures)} failed downloads`}
         />
-      </div>
+      </Card>
       {versions.length === 0 && (
         <Card>
           <div className="empty">

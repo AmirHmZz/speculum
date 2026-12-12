@@ -10,7 +10,6 @@ import {
 import { AlertCircle, Check, Copy, Loader2 } from 'lucide-react'
 import { roleApi, type DashboardRole } from './api'
 import { Button } from './components/ui/button'
-import { Card, CardContent } from './components/ui/card'
 import { Dialog } from './components/ui/dialog'
 export function useData<T>(path: string, revision = 0, role: DashboardRole = 'admin') {
   const [data, setData] = useState<T>()
@@ -111,16 +110,14 @@ export function Stat({
   icon?: ReactNode
 }) {
   return (
-    <Card>
-      <CardContent className="stat">
-        <div className="stat-label">
-          {label}
-          {icon}
-        </div>
-        <div className="stat-value">{value}</div>
-        {detail && <div className="stat-detail">{detail}</div>}
-      </CardContent>
-    </Card>
+    <div className="stat">
+      <div className="stat-label">
+        {icon}
+        {label}
+      </div>
+      <div className="stat-value">{value}</div>
+      {detail && <div className="stat-detail">{detail}</div>}
+    </div>
   )
 }
 export function Code({ children }: { children: string }) {

@@ -44,7 +44,7 @@ export function SelectContent({
       <SelectPrimitive.Content
         data-slot="select-content"
         className={cn(
-          'select-glass relative z-50 max-h-[var(--radix-select-content-available-height)] min-w-32 overflow-hidden rounded-xl border text-foreground',
+          'relative z-50 max-h-[var(--radix-select-content-available-height)] min-w-32 overflow-hidden rounded-xl border bg-card text-foreground shadow-lg',
           className,
         )}
         position={position}

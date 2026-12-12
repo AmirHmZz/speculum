@@ -17,9 +17,9 @@ export function Dialog({
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs" />
-        <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 grid w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 gap-5 rounded-xl border bg-background p-6 shadow-xl max-h-[90vh] overflow-auto">
-          <div>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-slate-950/50" />
+        <DialogPrimitive.Content className="fixed left-1/2 top-1/2 z-50 grid grid-cols-1 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 gap-5 rounded-2xl border bg-card p-5 sm:p-6 shadow-xl max-h-[90dvh] overflow-auto wrap-anywhere">
+          <div className="pr-7">
             <DialogPrimitive.Title className="text-lg font-semibold">{title}</DialogPrimitive.Title>
             <DialogPrimitive.Description
               className={description ? 'mt-1 text-sm text-muted-foreground' : 'sr-only'}
@@ -28,7 +28,7 @@ export function Dialog({
             </DialogPrimitive.Description>
           </div>
           {children}
-          <DialogPrimitive.Close className="absolute right-4 top-4 rounded-sm opacity-70 hover:opacity-100 focus-visible:outline-2">
+          <DialogPrimitive.Close className="absolute right-3 top-3 rounded-lg p-2 text-muted-foreground hover:bg-muted hover:text-foreground">
             <X className="size-4" />
             <span className="sr-only">Close</span>
           </DialogPrimitive.Close>

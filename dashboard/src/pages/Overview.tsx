@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import {
-  Activity, ArrowDownToLine, ArrowRight, Gauge, HardDrive, KeyRound, Package,
-  RefreshCw, Terminal,
+  Activity, ArrowDownToLine, ArrowRight, ChevronRight, HardDrive, KeyRound, Package,
+  RefreshCw, Send, Terminal,
 } from 'lucide-react'
 import {
   isDistro, labels, registries, registryIcon, registryDescription,
@@ -31,12 +31,13 @@ export function Overview({ onPackages, role = 'admin', username }: {
   const settings = useData<OverviewConfig>(role === 'admin' ? '/settings' : '/config', revision, role)
   if (!summary.data) return summary.loading ? <Loading /> : <ErrorMessage message={summary.error} />
   const { total, registries: registryStats } = summary.data
+  const hitPercent = total.requests ? (total.hits / total.requests) * 100 : 0
   const refreshing = summary.loading || settings.loading
   const visible = registries.filter((kind) => scope === 'all' || (scope === 'distro') === isDistro(kind))
 
   return (
     <div className="overview">
-      <div className="page-heading overview-heading">
+      <div className="page-heading">
         <div>
           <h1>Overview</h1>
           <p>Monitor package mirrors, cache storage, and download traffic.</p>
@@ -52,12 +53,32 @@ export function Overview({ onPackages, role = 'admin', username }: {
         </div>
       </div>
       <ErrorMessage message={summary.error || settings.error} />
-      <div className="stats-grid">
-        <Stat label="Cached packages" value={number(total.packages)} detail={`${number(total.versions)} versions downloaded`} icon={<Package size={17} />} />
-        <Stat label="Cache storage" value={bytes(total.stored_bytes)} detail={`${number(total.files)} files on disk`} icon={<HardDrive size={17} />} />
-        <Stat label="Download requests" value={number(total.requests)} detail={`${number(total.hits)} served from cache`} icon={<ArrowDownToLine size={17} />} />
-        <Stat label="Cache hit rate" value={total.requests ? `${Math.round(total.hits / total.requests * 100)}%` : '—'} detail={total.requests ? `${number(total.misses)} cache misses` : 'No downloads yet'} icon={<Gauge size={17} />} />
-      </div>
+      <Card className="stats-grid">
+        <Stat
+          label="Cached packages"
+          value={number(total.packages)}
+          detail={`${number(total.versions)} versions downloaded`}
+          icon={<Package size={17} />}
+        />
+        <Stat
+          label="Cache storage"
+          value={bytes(total.stored_bytes)}
+          detail={`${number(total.files)} files on disk`}
+          icon={<HardDrive size={17} />}
+        />
+        <Stat
+          label="Download requests"
+          value={number(total.requests)}
+          detail={total.requests ? `${Math.round(hitPercent)}% served from cache` : 'No downloads yet'}
+          icon={<ArrowDownToLine size={17} />}
+        />
+        <Stat
+          label="Client traffic"
+          value={bytes(total.client_bytes)}
+          detail={`${bytes(total.upstream_bytes)} from upstream`}
+          icon={<Send size={17} />}
+        />
+      </Card>
       <div className="overview-grid">
         <Card className="mirror-panel">
           <div className="panel-heading">
@@ -82,9 +103,15 @@ export function Overview({ onPackages, role = 'admin', username }: {
             {visible.map((kind) => {
               const stats = registryStats[kind]
               const config = settings.data?.registries[kind]
+              const share = total.stored_bytes ? (stats.stored_bytes / total.stored_bytes) * 100 : 0
               return (
                 <li key={kind}>
-                  <button className="mirror-row mirror-columns" onClick={() => onPackages(kind)} aria-label={`Browse ${labels[kind]} packages`}>
+                  <button
+                    className="mirror-row mirror-columns"
+                    onClick={() => onPackages(kind)}
+                    aria-label={`Browse ${labels[kind]} packages`}
+                    aria-describedby={`mirror-status-${kind} mirror-count-${kind} mirror-storage-${kind} mirror-requests-${kind}`}
+                  >
                     <span className="mirror-name">
                       <span className={`registry-logo ${kind}`} aria-hidden="true">{registryIcon(kind)}</span>
                       <span>
@@ -92,7 +119,7 @@ export function Overview({ onPackages, role = 'admin', username }: {
                         <small>{registryDescription(kind)}</small>
                       </span>
                     </span>
-                    <span className="mirror-status">
+                    <span className="mirror-status" id={`mirror-status-${kind}`}>
                       <span className={`mirror-state ${config?.enabled ? 'enabled' : ''}`}>
                         <span aria-hidden="true" />{config ? (config.enabled ? 'Enabled' : 'Disabled') : 'Unknown'}
                       </span>
@@ -100,10 +127,20 @@ export function Overview({ onPackages, role = 'admin', username }: {
                         <small>{config.auth_required && <KeyRound size={11} aria-hidden="true" />}{config.auth_required ? 'Token' : 'Public'}{role === 'admin' && config.proxy && ' · Proxy'}</small>
                       )}
                     </span>
-                    <span className="mirror-count">{number(stats.packages)}</span>
-                    <span className="mirror-storage">{bytes(stats.stored_bytes)}</span>
-                    <span className="mirror-requests">{number(stats.requests)}</span>
-                    <ArrowRight className="mirror-arrow" size={15} aria-hidden="true" />
+                    <span className="mirror-count" id={`mirror-count-${kind}`}>
+                      <span className="metric-label">Cached</span> {number(stats.packages)}
+                    </span>
+                    <span className="mirror-storage" id={`mirror-storage-${kind}`} title={`${share.toFixed(1)}% of cache storage`}>
+                      <span className="metric-label">Storage</span>{' '}
+                      {bytes(stats.stored_bytes)}
+                      <span className="storage-track" aria-hidden="true">
+                        <span style={{ width: `${share}%` }} />
+                      </span>
+                    </span>
+                    <span className="mirror-requests" id={`mirror-requests-${kind}`}>
+                      <span className="metric-label">Requests</span> {number(stats.requests)}
+                    </span>
+                    <ChevronRight className="mirror-arrow" size={15} aria-hidden="true" />
                   </button>
                 </li>
               )
@@ -111,12 +148,12 @@ export function Overview({ onPackages, role = 'admin', username }: {
           </ul>
         </Card>
         <div className="overview-rail">
-          <Traffic total={total} />
+          <Traffic total={total} hitPercent={hitPercent} />
           <Card className="connect-card">
             <span className="connect-icon"><Terminal size={21} /></span>
             <h2>Connect a package manager</h2>
             <p>Get the mirror URL and copy the configuration for your client.</p>
-            <Button variant="outline" asChild>
+            <Button asChild>
               <a href="#client-setup">Client setup <ArrowRight /></a>
             </Button>
           </Card>
@@ -129,28 +166,29 @@ export function Overview({ onPackages, role = 'admin', username }: {
   )
 }
 
-function Traffic({ total }: { total: Totals }) {
-  const hitPercent = total.requests ? Math.round(total.hits / total.requests * 100) : 0
+function Traffic({ total, hitPercent }: { total: Totals; hitPercent: number }) {
   return (
-    <section className="traffic-panel" aria-labelledby="traffic-title">
+    <section className="surface traffic-panel" aria-labelledby="traffic-title">
       <div className="traffic-title">
+        <h2 id="traffic-title">Download traffic</h2>
+        <Activity size={18} aria-hidden="true" />
+      </div>
+      <p className="muted">Lifetime totals</p>
+      <div
+        className="traffic-ring"
+        style={total.requests ? {
+          background: `conic-gradient(var(--hit) ${hitPercent}%, var(--miss) 0)`,
+        } : undefined}
+      >
         <div>
-          <h2 id="traffic-title">Download traffic</h2>
-          <p>Lifetime totals</p>
+          <strong>{total.requests ? `${Math.round(hitPercent)}%` : '—'}</strong>
+          <span>Cache hit rate</span>
         </div>
-        <Activity size={19} aria-hidden="true" />
       </div>
-      <div className="traffic-volume">
-        <strong>{bytes(total.client_bytes)}</strong>
-        <span>delivered to clients</span>
-      </div>
-      <div className={`traffic-meter ${total.requests ? 'has-traffic' : ''}`} aria-hidden="true">
-        <span style={{ width: `${hitPercent}%` }} />
-      </div>
-      <div className="traffic-key">
-        <span><i aria-hidden="true" />{number(total.hits)} hits</span>
-        <span><i aria-hidden="true" />{number(total.misses)} misses</span>
-      </div>
+      <dl className="traffic-key">
+        <div><dt>Hits</dt><dd>{number(total.hits)}</dd></div>
+        <div><dt>Misses</dt><dd>{number(total.misses)}</dd></div>
+      </dl>
       <dl className="traffic-details">
         <div><dt>Upstream downloads</dt><dd>{number(total.upstream_downloads)}</dd></div>
         <div><dt>Upstream traffic</dt><dd>{bytes(total.upstream_bytes)}</dd></div>
