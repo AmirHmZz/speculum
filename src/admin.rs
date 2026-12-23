@@ -11,11 +11,23 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::Row;
-use std::sync::Arc;
+use sqlx::{Row, SqlitePool};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
 
 pub async fn settings(State(app): State<Arc<App>>) -> Json<Settings> {
     Json(app.snapshot().await.settings.redacted())
+}
+pub async fn osv_scan_status(State(app): State<Arc<App>>) -> Json<crate::osv::ScanStatus> {
+    Json(app.osv_scan.status())
+}
+pub async fn start_osv_scan(
+    State(app): State<Arc<App>>,
+) -> (StatusCode, Json<crate::osv::ScanStatus>) {
+    (StatusCode::ACCEPTED, Json(app.osv_scan.request()))
 }
 pub async fn update_settings(
     State(app): State<Arc<App>>,
@@ -213,8 +225,26 @@ fn package_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "upstream_downloads":row.get::<i64,_>("upstream_downloads"),"failures":row.get::<i64,_>("failures"),"upstream_bytes":row.get::<i64,_>("upstream_bytes"),"client_bytes":row.get::<i64,_>("client_bytes"),"last_access":row.get::<Option<i64>,_>("last_access")})
 }
 const PACKAGE_SELECT: &str = "SELECT p.*, (SELECT COUNT(DISTINCT version) FROM artifacts WHERE package_id=p.id AND downloaded_at IS NOT NULL AND version<>'' AND is_sidecar=0) AS versions,(SELECT COUNT(*) FROM artifacts WHERE package_id=p.id AND downloaded_at IS NOT NULL) AS files, (SELECT COALESCE(SUM(size),0) FROM artifacts WHERE package_id=p.id AND downloaded_at IS NOT NULL) AS stored_bytes FROM packages p";
+const SUMMARY_SELECT: &str = "
+    WITH downloaded AS (
+        SELECT package_id, COUNT(*) AS files, SUM(size) AS stored_bytes,
+            COUNT(DISTINCT CASE WHEN version <> '' AND is_sidecar = 0 THEN version END) AS versions
+        FROM artifacts
+        WHERE downloaded_at IS NOT NULL
+        GROUP BY package_id
+    )
+    SELECT p.registry, COUNT(*) AS known_packages, COUNT(d.package_id) AS packages,
+        COALESCE(SUM(d.versions), 0) AS versions, COALESCE(SUM(d.files), 0) AS files,
+        COALESCE(SUM(d.stored_bytes), 0) AS stored_bytes, SUM(p.requests) AS requests,
+        SUM(p.hits) AS hits, SUM(p.misses) AS misses, SUM(p.upstream_downloads) AS upstream_downloads,
+        SUM(p.failures) AS failures, SUM(p.upstream_bytes) AS upstream_bytes,
+        SUM(p.client_bytes) AS client_bytes, MAX(p.last_access) AS last_access
+    FROM packages p
+    LEFT JOIN downloaded d ON d.package_id = p.id
+    GROUP BY p.registry";
+
 fn add(totals: &mut Totals, row: &sqlx::sqlite::SqliteRow) {
-    totals.packages += i64::from(row.get::<i64, _>("files") > 0);
+    totals.packages += row.get::<i64, _>("packages");
     totals.versions += row.get::<i64, _>("versions");
     totals.files += row.get::<i64, _>("files");
     totals.stored_bytes += row.get::<i64, _>("stored_bytes");
@@ -227,21 +257,141 @@ fn add(totals: &mut Totals, row: &sqlx::sqlite::SqliteRow) {
     totals.client_bytes += row.get::<i64, _>("client_bytes");
     totals.last_access = totals.last_access.max(row.get("last_access"));
 }
-pub async fn summary(State(app): State<Arc<App>>) -> Result<Json<Value>> {
-    let rows = sqlx::query(PACKAGE_SELECT).fetch_all(&app.db).await?;
+async fn load_summary(db: &SqlitePool) -> Result<Value> {
+    let started = Instant::now();
+    let mut connection = db.acquire().await?;
+    let acquired = Instant::now();
+    let rows = sqlx::query(SUMMARY_SELECT)
+        .fetch_all(&mut *connection)
+        .await?;
+    tracing::debug!(
+        pool_wait_ms = (acquired - started).as_millis(),
+        query_ms = acquired.elapsed().as_millis(),
+        "Dashboard summary query completed"
+    );
     let mut total = Totals::default();
+    let mut known_packages = 0i64;
     let mut registries =
         std::collections::BTreeMap::from(crate::config::REGISTRIES.map(|k| (k, Totals::default())));
     for row in &rows {
+        known_packages += row.get::<i64, _>("known_packages");
         add(&mut total, row);
         if let Some(totals) = registries.get_mut(row.get::<String, _>("registry").as_str()) {
             add(totals, row);
         }
     }
-    Ok(Json(
-        json!({"total":total,"registries":registries,"known_packages":rows.len()}),
-    ))
+    Ok(json!({"total":total,"registries":registries,"known_packages":known_packages}))
 }
+
+const SUMMARY_TTL: Duration = Duration::from_secs(30);
+const SUMMARY_RETRY_DELAY: Duration = Duration::from_secs(5);
+type SummaryRefresh = watch::Receiver<Option<Result<Value>>>;
+
+#[derive(Default)]
+pub(crate) struct SummaryCache(Arc<Mutex<SummaryState>>);
+
+#[derive(Default)]
+struct SummaryState {
+    snapshot: Option<(Value, Instant)>,
+    in_flight: Option<SummaryRefresh>,
+}
+
+impl SummaryState {
+    fn refresh(&mut self, app: &App) -> SummaryRefresh {
+        if let Some(refresh) = &self.in_flight {
+            return refresh.clone();
+        }
+        let (sender, receiver) = watch::channel(None);
+        self.in_flight = Some(receiver.clone());
+        let state = app.dashboard_summary.0.clone();
+        let db = app.db.clone();
+        app.deliveries.spawn(async move {
+            let result = load_summary(&db).await;
+            let mut state = state.lock().unwrap();
+            match &result {
+                Ok(value) => state.snapshot = Some((value.clone(), Instant::now() + SUMMARY_TTL)),
+                Err(_) => {
+                    if let Some((_, refresh_after)) = &mut state.snapshot {
+                        *refresh_after = Instant::now() + SUMMARY_RETRY_DELAY;
+                    }
+                }
+            }
+            sender.send_replace(Some(result));
+            state.in_flight = None;
+        });
+        receiver
+    }
+}
+
+pub fn warm_summary(app: &App) {
+    app.dashboard_summary.0.lock().unwrap().refresh(app);
+}
+
+#[derive(Deserialize)]
+pub struct SummaryQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+pub async fn summary(
+    State(app): State<Arc<App>>,
+    Query(query): Query<SummaryQuery>,
+) -> Result<Json<Value>> {
+    let mut refresh = {
+        let mut state = app.dashboard_summary.0.lock().unwrap();
+        if !query.refresh
+            && let Some((value, refresh_after)) = &state.snapshot
+        {
+            let snapshot = value.clone();
+            if Instant::now() >= *refresh_after {
+                state.refresh(&app);
+            }
+            return Ok(Json(snapshot));
+        }
+        state.refresh(&app)
+    };
+    let result = refresh
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|error| Error::from(anyhow::Error::from(error)))?;
+    match result.as_ref().unwrap() {
+        Ok(value) => Ok(Json(value.clone())),
+        Err(error) => Err(Error(error.0, error.1.clone())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_summary_returns_cached_values_and_refreshes_in_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::open(dir.path()).await.unwrap();
+        warm_summary(&app);
+        let read = || summary(State(app.clone()), Query(SummaryQuery { refresh: false }));
+        let Json(initial) = read().await.unwrap();
+        assert_eq!(initial["known_packages"], 0);
+
+        app.package("npm", "demo").await.unwrap();
+        let Json(cached) = read().await.unwrap();
+        assert_eq!(cached, initial);
+
+        {
+            let mut state = app.dashboard_summary.0.lock().unwrap();
+            state.snapshot.as_mut().unwrap().1 = Instant::now();
+        }
+        let Json(stale) = read().await.unwrap();
+        assert_eq!(stale, initial);
+
+        app.deliveries.close();
+        app.deliveries.wait().await;
+        let Json(updated) = read().await.unwrap();
+        assert_eq!(updated["known_packages"], 1);
+        assert_eq!(updated["total"]["packages"], 0);
+    }
+}
+
 #[derive(Deserialize)]
 pub struct PackageQuery {
     pub registry: Option<String>,

@@ -11,9 +11,10 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::{sync::Notify, time::Instant};
 
 mod inventory;
 pub(crate) use inventory::block;
@@ -360,26 +361,85 @@ async fn check_pages(
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanStatus {
+    #[default]
+    Idle,
+    Queued,
+    Running,
+    Completed,
+    Incomplete,
+    Failed,
+}
+
+#[derive(Default)]
+pub(crate) struct ScanControl {
+    status: Mutex<ScanStatus>,
+    requested: Notify,
+}
+
+impl ScanControl {
+    pub(crate) fn status(&self) -> ScanStatus {
+        *self.status.lock().unwrap()
+    }
+
+    pub(crate) fn request(&self) -> ScanStatus {
+        let mut status = self.status.lock().unwrap();
+        if !matches!(*status, ScanStatus::Queued | ScanStatus::Running) {
+            *status = ScanStatus::Queued;
+            self.requested.notify_one();
+        }
+        *status
+    }
+
+    fn start(&self, scheduled: bool) -> bool {
+        let mut status = self.status.lock().unwrap();
+        if scheduled || *status == ScanStatus::Queued {
+            *status = ScanStatus::Running;
+            return true;
+        }
+        false
+    }
+}
+
 pub async fn run_periodic_scans(app: Arc<App>) {
     let mut schedule = app.osv_interval.subscribe();
+    let mut interval = *schedule.borrow_and_update();
+    let mut next_scan = Instant::now();
     loop {
-        let interval = *schedule.borrow_and_update();
-        if interval == 0 {
-            let _ = schedule.changed().await;
-            continue;
-        }
-        if let Err(error) = scan_cached(&app).await {
-            tracing::warn!(error=%error.1, "Cached package OSV scan failed");
+        if app
+            .osv_scan
+            .start(interval > 0 && Instant::now() >= next_scan)
+        {
+            let status = match scan_cached_with_status(&app).await {
+                Ok(status) => status,
+                Err(error) => {
+                    tracing::warn!(error=%error.1, "Cached package OSV scan failed");
+                    ScanStatus::Failed
+                }
+            };
+            *app.osv_scan.status.lock().unwrap() = status;
+            next_scan = Instant::now() + Duration::from_secs(interval);
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(interval)) => {},
-            _ = schedule.changed() => {},
+            _ = tokio::time::sleep_until(next_scan), if interval > 0 => {},
+            _ = app.osv_scan.requested.notified() => {},
+            _ = schedule.changed() => {
+                interval = *schedule.borrow_and_update();
+                next_scan = Instant::now();
+            },
         }
     }
 }
 
 pub async fn scan_cached(app: &App) -> Result<()> {
+    scan_cached_with_status(app).await.map(|_| ())
+}
+
+async fn scan_cached_with_status(app: &App) -> Result<ScanStatus> {
     let runtime = app.snapshot().await;
+    let mut status = ScanStatus::Completed;
     inventory::evict_blocked(app, None).await?;
     let artifacts: Vec<String> =
         sqlx::query_scalar("SELECT id FROM artifacts WHERE downloaded_at IS NOT NULL")
@@ -396,7 +456,8 @@ pub async fn scan_cached(app: &App) -> Result<()> {
         match identities(app, &runtime, &artifact, fetch_indexes).await {
             Ok(identities) => inventory::link(app, &id, &identities).await?,
             Err(error) => {
-                tracing::warn!(artifact_id=%id, error=%error.1, "Cached package OSV identity unavailable")
+                tracing::warn!(artifact_id=%id, error=%error.1, "Cached package OSV identity unavailable");
+                status = ScanStatus::Incomplete;
             }
         }
     }
@@ -404,15 +465,21 @@ pub async fn scan_cached(app: &App) -> Result<()> {
     let mut scans = stream::iter(targets.into_iter().map(|(id, registry, identity)| {
         let runtime = &runtime;
         async move {
-            refresh(app, runtime, &registry, id, &identity).await?;
-            inventory::evict_blocked(app, Some(id)).await
+            let checked = refresh(app, runtime, &registry, id, &identity).await?;
+            inventory::evict_blocked(app, Some(id)).await?;
+            Ok::<_, Error>(checked)
         }
     }))
     .buffer_unordered(4);
     while let Some(result) = scans.next().await {
-        if let Err(error) = result {
-            tracing::warn!(error=%error.1, "Unable to save cached package OSV result");
+        match result {
+            Ok(true) => {}
+            Ok(false) => status = ScanStatus::Incomplete,
+            Err(error) => {
+                tracing::warn!(error=%error.1, "Unable to save cached package OSV result");
+                status = ScanStatus::Incomplete;
+            }
         }
     }
-    Ok(())
+    Ok(status)
 }

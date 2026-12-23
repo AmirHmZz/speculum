@@ -21,6 +21,10 @@ pub fn router(app: Arc<App>) -> Router {
             "/settings",
             get(admin::settings).put(admin::update_settings),
         )
+        .route(
+            "/osv/scan",
+            get(admin::osv_scan_status).post(admin::start_osv_scan),
+        )
         .route("/credentials", axum::routing::put(admin::update_admin))
         .route("/users", get(admin::users).post(admin::create_user))
         .route(

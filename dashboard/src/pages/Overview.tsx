@@ -9,7 +9,7 @@ import {
 } from '../api'
 import { Button } from '../components/ui/button'
 import { Card } from '../components/ui/card'
-import { ErrorMessage, Loading, Stat, useData } from '../common'
+import { ErrorMessage, Stat, useData } from '../common'
 import { bytes, number } from '../lib/utils'
 import { ClientConfiguration } from '../components/client-configuration'
 
@@ -27,11 +27,11 @@ export function Overview({ onPackages, role = 'admin', username }: {
 }) {
   const [revision, setRevision] = useState(0)
   const [scope, setScope] = useState<Scope>('all')
-  const summary = useData<Summary>('/summary', revision, role)
+  const summary = useData<Summary>(revision ? '/summary?refresh=true' : '/summary', revision, role)
   const settings = useData<OverviewConfig>(role === 'admin' ? '/settings' : '/config', revision, role)
-  if (!summary.data) return summary.loading ? <Loading /> : <ErrorMessage message={summary.error} />
-  const { total, registries: registryStats } = summary.data
-  const hitPercent = total.requests ? (total.hits / total.requests) * 100 : 0
+  const total = summary.data?.total
+  const hitPercent = total?.requests ? (total.hits / total.requests) * 100 : 0
+  const loadingStats = summary.loading && !total
   const refreshing = summary.loading || settings.loading
   const visible = registries.filter((kind) => scope === 'all' || (scope === 'distro') === isDistro(kind))
 
@@ -53,29 +53,30 @@ export function Overview({ onPackages, role = 'admin', username }: {
         </div>
       </div>
       <ErrorMessage message={summary.error || settings.error} />
-      <Card className="stats-grid">
+      {loadingStats && <p className="sr-only" role="status">Loading dashboard statistics</p>}
+      <Card className="stats-grid" aria-busy={loadingStats}>
         <Stat
           label="Cached packages"
-          value={number(total.packages)}
-          detail={`${number(total.versions)} versions downloaded`}
+          value={total ? number(total.packages) : '—'}
+          detail={total && `${number(total.versions)} versions downloaded`}
           icon={<Package size={17} />}
         />
         <Stat
           label="Cache storage"
-          value={bytes(total.stored_bytes)}
-          detail={`${number(total.files)} files on disk`}
+          value={total ? bytes(total.stored_bytes) : '—'}
+          detail={total && `${number(total.files)} files on disk`}
           icon={<HardDrive size={17} />}
         />
         <Stat
           label="Download requests"
-          value={number(total.requests)}
-          detail={total.requests ? `${Math.round(hitPercent)}% served from cache` : 'No downloads yet'}
+          value={total ? number(total.requests) : '—'}
+          detail={total && (total.requests ? `${Math.round(hitPercent)}% served from cache` : 'No downloads yet')}
           icon={<ArrowDownToLine size={17} />}
         />
         <Stat
           label="Client traffic"
-          value={bytes(total.client_bytes)}
-          detail={`${bytes(total.upstream_bytes)} from upstream`}
+          value={total ? bytes(total.client_bytes) : '—'}
+          detail={total && `${bytes(total.upstream_bytes)} from upstream`}
           icon={<Send size={17} />}
         />
       </Card>
@@ -101,9 +102,9 @@ export function Overview({ onPackages, role = 'admin', username }: {
           </div>
           <ul className="mirror-list">
             {visible.map((kind) => {
-              const stats = registryStats[kind]
+              const stats = summary.data?.registries[kind]
               const config = settings.data?.registries[kind]
-              const share = total.stored_bytes ? (stats.stored_bytes / total.stored_bytes) * 100 : 0
+              const share = stats && total?.stored_bytes ? (stats.stored_bytes / total.stored_bytes) * 100 : 0
               return (
                 <li key={kind}>
                   <button
@@ -128,17 +129,17 @@ export function Overview({ onPackages, role = 'admin', username }: {
                       )}
                     </span>
                     <span className="mirror-count" id={`mirror-count-${kind}`}>
-                      <span className="metric-label">Cached</span> {number(stats.packages)}
+                      <span className="metric-label">Cached</span> {stats ? number(stats.packages) : '—'}
                     </span>
-                    <span className="mirror-storage" id={`mirror-storage-${kind}`} title={`${share.toFixed(1)}% of cache storage`}>
+                    <span className="mirror-storage" id={`mirror-storage-${kind}`} title={stats && `${share.toFixed(1)}% of cache storage`}>
                       <span className="metric-label">Storage</span>{' '}
-                      {bytes(stats.stored_bytes)}
+                      {stats ? bytes(stats.stored_bytes) : '—'}
                       <span className="storage-track" aria-hidden="true">
                         <span style={{ width: `${share}%` }} />
                       </span>
                     </span>
                     <span className="mirror-requests" id={`mirror-requests-${kind}`}>
-                      <span className="metric-label">Requests</span> {number(stats.requests)}
+                      <span className="metric-label">Requests</span> {stats ? number(stats.requests) : '—'}
                     </span>
                     <ChevronRight className="mirror-arrow" size={15} aria-hidden="true" />
                   </button>
@@ -148,7 +149,7 @@ export function Overview({ onPackages, role = 'admin', username }: {
           </ul>
         </Card>
         <div className="overview-rail">
-          <Traffic total={total} hitPercent={hitPercent} />
+          <Traffic total={total} hitPercent={hitPercent} loading={loadingStats} />
           <Card className="connect-card">
             <span className="connect-icon"><Terminal size={21} /></span>
             <h2>Connect a package manager</h2>
@@ -166,9 +167,9 @@ export function Overview({ onPackages, role = 'admin', username }: {
   )
 }
 
-function Traffic({ total, hitPercent }: { total: Totals; hitPercent: number }) {
+function Traffic({ total, hitPercent, loading }: { total?: Totals; hitPercent: number; loading: boolean }) {
   return (
-    <section className="surface traffic-panel" aria-labelledby="traffic-title">
+    <section className="surface traffic-panel" aria-labelledby="traffic-title" aria-busy={loading}>
       <div className="traffic-title">
         <h2 id="traffic-title">Download traffic</h2>
         <Activity size={18} aria-hidden="true" />
@@ -176,23 +177,23 @@ function Traffic({ total, hitPercent }: { total: Totals; hitPercent: number }) {
       <p className="muted">Lifetime totals</p>
       <div
         className="traffic-ring"
-        style={total.requests ? {
+        style={total?.requests ? {
           background: `conic-gradient(var(--hit) ${hitPercent}%, var(--miss) 0)`,
         } : undefined}
       >
         <div>
-          <strong>{total.requests ? `${Math.round(hitPercent)}%` : '—'}</strong>
+          <strong>{total?.requests ? `${Math.round(hitPercent)}%` : '—'}</strong>
           <span>Cache hit rate</span>
         </div>
       </div>
       <dl className="traffic-key">
-        <div><dt>Hits</dt><dd>{number(total.hits)}</dd></div>
-        <div><dt>Misses</dt><dd>{number(total.misses)}</dd></div>
+        <div><dt>Hits</dt><dd>{total ? number(total.hits) : '—'}</dd></div>
+        <div><dt>Misses</dt><dd>{total ? number(total.misses) : '—'}</dd></div>
       </dl>
       <dl className="traffic-details">
-        <div><dt>Upstream downloads</dt><dd>{number(total.upstream_downloads)}</dd></div>
-        <div><dt>Upstream traffic</dt><dd>{bytes(total.upstream_bytes)}</dd></div>
-        <div><dt>Failed downloads</dt><dd>{number(total.failures)}</dd></div>
+        <div><dt>Upstream downloads</dt><dd>{total ? number(total.upstream_downloads) : '—'}</dd></div>
+        <div><dt>Upstream traffic</dt><dd>{total ? bytes(total.upstream_bytes) : '—'}</dd></div>
+        <div><dt>Failed downloads</dt><dd>{total ? number(total.failures) : '—'}</dd></div>
       </dl>
     </section>
   )

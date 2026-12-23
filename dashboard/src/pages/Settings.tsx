@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Check, LockKeyhole, Save } from 'lucide-react'
+import { Check, LockKeyhole, RefreshCw, Save } from 'lucide-react'
 import {
   api,
   registries,
@@ -19,6 +19,72 @@ import { PasswordForm } from '../auth-ui'
 import { ErrorMessage, Field, Loading, Toggle, useData } from '../common'
 
 const defaultProxy = { url: 'socks5h://127.0.0.1:1080', username: null, password: null }
+
+const scanMessages = {
+  idle: '',
+  queued: 'OSV scan queued.',
+  running: 'Checking cached packages with OSV…',
+  completed: 'OSV scan complete.',
+  incomplete: 'Some OSV checks could not complete. See the server logs for details.',
+  failed: 'OSV scan failed. See the server logs for details.',
+}
+type ScanStatus = keyof typeof scanMessages
+
+function OsvScanControl() {
+  const [status, setStatus] = useState<ScanStatus>()
+  const [starting, setStarting] = useState(false)
+  const [error, setError] = useState('')
+  const scanning = status === 'queued' || status === 'running'
+
+  useEffect(() => {
+    if (starting) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    async function readStatus() {
+      try {
+        const next = await api<ScanStatus>('/osv/scan', { signal: controller.signal })
+        if (controller.signal.aborted) return
+        setStatus(next)
+        if (next === 'queued' || next === 'running') timer = setTimeout(readStatus, 1500)
+      } catch (error) {
+        if (controller.signal.aborted) return
+        setStatus(undefined)
+        setError((error as Error).message)
+      }
+    }
+    void readStatus()
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+    }
+  }, [starting])
+
+  async function checkNow() {
+    setStarting(true)
+    setError('')
+    try {
+      setStatus(await api<ScanStatus>('/osv/scan', { method: 'POST' }))
+    } catch (error) {
+      setError((error as Error).message)
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  return (
+    <div className="form">
+      <div className="flex flex-wrap items-center gap-3">
+        <Button type="button" variant="outline" disabled={starting || scanning} onClick={checkNow}>
+          <RefreshCw className={starting || scanning ? 'animate-spin' : undefined} />
+          Check now
+        </Button>
+        <p className="field-hint">Scan cached packages using the saved settings.</p>
+      </div>
+      {status && scanMessages[status] && <p className="field-hint" role="status">{scanMessages[status]}</p>}
+      <ErrorMessage message={error} />
+    </div>
+  )
+}
 
 function ProxyFields({ proxy, onChange }: { proxy: ProxyConfig; onChange: (proxy: ProxyConfig) => void }) {
   return (
@@ -269,6 +335,7 @@ export function SettingsPage({
               value={settings.osv_scan_interval_seconds}
               onValueChange={(value) => update('osv_scan_interval_seconds', value ?? 0)}
             />
+            <OsvScanControl />
             <Toggle
               label="Use a dedicated OSV proxy"
               hint="Applies to all OSV queries. When off, each query uses its registry’s connection settings."

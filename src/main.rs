@@ -56,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
     let app = App::open(Path::new("data")).await?;
     let listener = tokio::net::TcpListener::bind(listen_address()?).await?;
     tracing::info!(address=%listener.local_addr()?,"Speculum listening");
+    speculum::admin::warm_summary(&app);
     let cleanup = tokio::spawn(cleanup_loop(app.clone()));
     let osv = tokio::spawn(speculum::osv::run_periodic_scans(app.clone()));
     axum::serve(

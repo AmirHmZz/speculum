@@ -1703,7 +1703,7 @@ async fn npm_scopes_cargo_downloads_and_cache_deletion_preserve_totals() {
     );
     let after: Value = h
         .client
-        .get(format!("{}/api/admin/summary", h.base))
+        .get(format!("{}/api/admin/summary?refresh=true", h.base))
         .header("cookie", &cookie)
         .send()
         .await
@@ -2929,7 +2929,7 @@ async fn dashboard_reads_share_global_inventory_and_keep_mutations_admin_only() 
         .status(),
         204
     );
-    let after = shared_read(&h, &admin, users, "/summary").await;
+    let after = shared_read(&h, &admin, users, "/summary?refresh=true").await;
     assert_eq!(after["total"]["requests"], summary["total"]["requests"]);
     assert_eq!(after["total"]["stored_bytes"], 30);
     assert_eq!(
@@ -4341,6 +4341,110 @@ async fn osv_checks_exact_versions_on_misses_and_blocks_before_download() {
     }
     .with_subscriber(subscriber)
     .await;
+}
+
+#[tokio::test]
+async fn admin_can_check_osv_with_periodic_scans_disabled() {
+    let mut h = Harness::new(false).await;
+    let mut settings = h.app.snapshot().await.settings;
+    settings.osv_scan_interval_seconds = 0;
+    h.app.save_settings(settings).await.unwrap();
+
+    let metadata = h.pypi().await;
+    let response = h
+        .client
+        .get(metadata["files"][0]["url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), "fixture archive");
+    h.upstream.osv_queries.lock().unwrap().clear();
+    h.upstream.respond(
+        "/v1/query",
+        200,
+        &[],
+        r#"{"vulns":[{"id":"PYSEC-fixture","database_specific":{"severity":"HIGH"}}]}"#,
+    );
+
+    let url = format!("{}/api/admin/osv/scan", h.base);
+    let (cookie, csrf) = h.login().await;
+    assert_eq!(h.client.post(&url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        h.client
+            .post(&url)
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let start = || {
+        h.client
+            .post(&url)
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &csrf)
+    };
+    let status = || h.client.get(&url).header("cookie", &cookie);
+    let maintenance = h.app.maintenance.write().await;
+    h.tasks.push(tokio::spawn(speculum::osv::run_periodic_scans(
+        h.app.clone(),
+    )));
+    let queued = start().send().await.unwrap();
+    assert_eq!(queued.status(), 202);
+    assert_eq!(queued.json::<String>().await.unwrap(), "queued");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if status()
+                .send()
+                .await
+                .unwrap()
+                .json::<String>()
+                .await
+                .unwrap()
+                == "running"
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let duplicate = start().send().await.unwrap();
+    assert_eq!(duplicate.status(), 202);
+    assert_eq!(duplicate.json::<String>().await.unwrap(), "running");
+    drop(maintenance);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if status()
+                .send()
+                .await
+                .unwrap()
+                .json::<String>()
+                .await
+                .unwrap()
+                == "completed"
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(h.upstream.osv_queries.lock().unwrap().len(), 1);
+    let findings: String = sqlx::query_scalar("SELECT findings FROM osv_versions")
+        .fetch_one(&h.app.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&findings).unwrap()[0]["id"],
+        "PYSEC-fixture"
+    );
 }
 
 #[tokio::test]
