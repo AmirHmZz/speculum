@@ -748,14 +748,26 @@
 .surface > .table-scroll:first-child th {
   border-top: 0;
 }
+.package-name-column {
+  width: 280px;
+  max-width: 280px;
+}
 .package-link {
   display: flex;
   align-items: center;
   gap: 10px;
+  max-width: 240px;
   font-weight: 600;
   color: var(--foreground);
 }
+.package-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .package-link svg {
+  flex: none;
   color: var(--muted-foreground);
 }
 .package-link:hover, .package-link:hover svg {

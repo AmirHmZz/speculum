@@ -83,7 +83,7 @@ export function Packages({ role = 'admin', initialRegistry = '' }: {
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Package</TableHead>
+              <TableHead className="package-name-column">Package</TableHead>
               <TableHead>Registry</TableHead>
               <TableHead>Versions</TableHead>
               <TableHead>Vulnerabilities</TableHead>
@@ -96,10 +96,10 @@ export function Packages({ role = 'admin', initialRegistry = '' }: {
           <TableBody>
             {data.data?.items.map((item) => (
               <TableRow key={item.id}>
-                <TableCell>
-                  <button className="package-link" onClick={() => setSelected(item.id)}>
+                <TableCell className="package-name-column">
+                  <button className="package-link" title={item.name} onClick={() => setSelected(item.id)}>
                     <PackageIcon size={16} />
-                    {item.name}
+                    <span className="package-name">{item.name}</span>
                     <ChevronRight size={13} />
                   </button>
                 </TableCell>
