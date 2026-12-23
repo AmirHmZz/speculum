@@ -107,7 +107,7 @@ export function Packages({ role = 'admin', initialRegistry = '' }: {
                   <span className={`registry-tag ${item.registry}`}>{labels[item.registry]}</span>
                 </TableCell>
                 <TableCell>{isDistro(item.registry) ? '—' : number(item.versions)}</TableCell>
-                <TableCell><SeverityCounts security={item.security} /></TableCell>
+                <TableCell><SeverityCounts security={item.security} applicable={isOsvApplicable(item)} /></TableCell>
                 <TableCell>{bytes(item.stored_bytes)}</TableCell>
                 <TableCell>{number(item.requests)}</TableCell>
                 <TableCell>
@@ -190,7 +190,14 @@ export function Packages({ role = 'admin', initialRegistry = '' }: {
 const severityNames = ['Unrated or none', 'Low', 'Medium', 'High', 'Critical']
 const severityOrder = [4, 3, 2, 1, 0]
 
-function SeverityCounts({ security }: { security?: PackageSecurity }) {
+function isOsvApplicable({ registry, name }: Package) {
+  if (!isDistro(registry)) return true
+  if (registry === 'alpine') return name.endsWith('.apk')
+  return name.startsWith('pool/') && (name.endsWith('.deb') || name.endsWith('.udeb'))
+}
+
+function SeverityCounts({ security, applicable }: { security?: PackageSecurity; applicable: boolean }) {
+  if (!applicable) return <span className="muted text-xs">Not applicable</span>
   if (!security || security.checked_at === null) return <span className="muted text-xs">Awaiting scan</span>
   return (
     <div className="security-summary">
@@ -206,7 +213,7 @@ function SeverityCounts({ security }: { security?: PackageSecurity }) {
   )
 }
 
-function PackageAdvisories({ security }: { security: PackageSecurity }) {
+function PackageAdvisories({ security, applicable }: { security: PackageSecurity; applicable: boolean }) {
   return (
     <Card className="version-card">
       <CardHeader>
@@ -215,10 +222,10 @@ function PackageAdvisories({ security }: { security: PackageSecurity }) {
             <CardTitle>OSV advisories</CardTitle>
             {security.checked_at !== null && <p className="muted text-xs mt-1">Last checked {date(security.checked_at)}</p>}
           </div>
-          <SeverityCounts security={security} />
+          <SeverityCounts security={security} applicable={applicable} />
         </div>
       </CardHeader>
-      <CardContent>
+      {applicable && <CardContent>
         {security.versions?.filter((version) => version.malware || version.findings.length > 0).map((version) => (
           <details className="security-version" key={`${version.ecosystem}/${version.name}/${version.version}`}>
             <summary>
@@ -238,7 +245,7 @@ function PackageAdvisories({ security }: { security: PackageSecurity }) {
         ))}
         {security.checked_at !== null && !security.blocked && security.counts.every((count) => count === 0) &&
           <p className="muted text-sm">OSV reported no matching advisories.</p>}
-      </CardContent>
+      </CardContent>}
     </Card>
   )
 }
@@ -310,7 +317,7 @@ function PackageDetails({ id, onBack, role }: { id: string; onBack: () => void; 
           detail={`${number(item.failures)} failed downloads`}
         />
       </Card>
-      {result.data.security && <PackageAdvisories security={result.data.security} />}
+      {result.data.security && <PackageAdvisories security={result.data.security} applicable={isOsvApplicable(item)} />}
       {versions.length === 0 && (
         <Card>
           <div className="empty">
