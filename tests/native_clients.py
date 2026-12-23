@@ -297,7 +297,8 @@ def main():
             assert len(upstream.downloads) == initial
             with closing(sqlite3.connect(root / "data/speculum.sqlite")) as database:
                 assert database.execute("SELECT COUNT(*) FROM artifacts WHERE downloaded_at IS NOT NULL AND version='2.0.0'").fetchone()[0] == 0
-            summary, _ = call(base, "/api/admin/summary", cookie=cookie)
+            # The dashboard can serve a cached snapshot; accounting assertions need current totals.
+            summary, _ = call(base, "/api/admin/summary?refresh=true", cookie=cookie)
             assert summary["total"]["packages"] == 6, summary
             assert summary["total"]["hits"] >= 6, summary
             shared, _ = call(base, "/api/user/summary", cookie=user_cookie)
