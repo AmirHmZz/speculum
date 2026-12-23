@@ -239,7 +239,7 @@ def main():
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     base = f"http://127.0.0.1:{port}"
-    env = {**os.environ, "SPECULUM_LISTEN_IP": "127.0.0.1", "SPECULUM_LISTEN_PORT": str(port), "RUST_LOG": "speculum=warn"}
+    env = {**os.environ, "SPECULUM_LISTEN_IP": "127.0.0.1", "SPECULUM_LISTEN_PORT": str(port), "SPECULUM_OSV_QUERY_URL": upstream.base + "/v1/query", "RUST_LOG": "speculum=warn"}
     with (root / "server.log").open("w") as log:
         process = subprocess.Popen([str(runtime_binary)], cwd=root, env=env, stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         try:

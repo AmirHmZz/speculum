@@ -526,6 +526,7 @@ async fn download(
     user_id: Option<&str>,
 ) -> Result<()> {
     let _permit = runtime.downloads.acquire().await;
+    crate::osv::check(app, runtime, artifact).await?;
     let fetch = FetchLog::new(&artifact.registry, "artifact", Method::GET, &artifact.url);
     let mut status = None;
     let mut transferred = 0;

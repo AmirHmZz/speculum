@@ -43,22 +43,28 @@ pub fn escape(value: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
-fn version(filename: &str) -> String {
-    if filename.ends_with(".whl") {
-        return filename.split('-').nth(1).unwrap_or("unknown").to_owned();
-    }
-    let mut stem = filename;
-    for extension in [".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar"] {
-        if let Some(value) = filename.strip_suffix(extension) {
-            stem = value;
-            break;
+pub(crate) fn distribution_version<'a>(name: &str, filename: &'a str) -> Option<&'a str> {
+    let version = if let Some(stem) = filename.strip_suffix(".whl") {
+        let (distribution, wheel_tags) = stem.split_once('-')?;
+        if normalize(distribution).ok()?.as_str() != name {
+            return None;
         }
-    }
-    stem.rsplit_once('-')
-        .map(|(_, version)| version)
-        .unwrap_or("unknown")
-        .to_owned()
+        wheel_tags.split_once('-')?.0
+    } else {
+        let stem = [".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar"]
+            .iter()
+            .find_map(|extension| filename.strip_suffix(extension))?;
+        stem.match_indices('-').find_map(|(index, _)| {
+            (normalize(&stem[..index]).ok()?.as_str() == name).then_some(&stem[index + 1..])
+        })?
+    };
+    version
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(version)
+        .starts_with(|ch: char| ch.is_ascii_digit())
+        .then_some(version)
 }
+
 const HTML: &str = "application/vnd.pypi.simple.v1+html";
 const JSON: &str = "application/vnd.pypi.simple.v1+json";
 
@@ -323,7 +329,9 @@ fn prepare_project(
             .ok_or_else(|| Error::upstream("Missing Python file URL"))?;
         let distribution = Distribution {
             filename: filename.into(),
-            version: version(filename),
+            version: distribution_version(name, filename)
+                .unwrap_or("unknown")
+                .to_owned(),
             url: resolve_link(base, href)?,
             checksums: file
                 .get("hashes")
@@ -589,8 +597,14 @@ mod tests {
         assert_eq!(parsed["files"][0]["yanked"], "review & test");
         assert_eq!(parsed["files"][0]["hashes"]["sha256"], "def");
         assert_eq!(parsed["files"][0]["core-metadata"]["sha256"], "abc");
-        assert_eq!(version("some_package-1.2.3-py3-none-any.whl"), "1.2.3");
-        assert_eq!(version("some-package-1.2.3.tar.gz"), "1.2.3");
+        assert_eq!(
+            distribution_version("some-package", "some_package-1.2.3-py3-none-any.whl"),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            distribution_version("some-package", "some-package-1.2.3-1.tar.gz"),
+            Some("1.2.3-1")
+        );
         assert!(escape("<script>\"").contains("&lt;script&gt;&quot;"));
     }
     #[test]

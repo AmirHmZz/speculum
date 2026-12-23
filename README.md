@@ -401,6 +401,15 @@ A rollback to a binary that predates Go support requires a pre-upgrade volume ba
 
 ## Cache and proxy behavior
 
+On artifact cache misses for npm, PyPI, Cargo, and Go, Speculum sends the package
+name, ecosystem, and exact version to [OSV](https://osv.dev/). Active `MAL-*`
+advisories block the download with HTTP 403. Other matching advisories are logged
+and the download proceeds through the existing checksum checks. A failed OSV
+lookup returns HTTP 503 and can be retried. Cache hits and HEAD probes do not
+perform a lookup. OSV requests use the registry's configured proxy, if any.
+To use an alternate OSV query endpoint, set
+`SPECULUM_OSV_QUERY_URL` (defaults to `https://api.osv.dev/v1/query`).
+
 - Metadata requests never prefetch package archives. Clients resolve normal
   dependencies, and each requested artifact is cached independently, including
   Go module manifests and ZIP files. Python metadata sidecars are downloaded

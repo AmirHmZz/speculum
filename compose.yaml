@@ -7,6 +7,7 @@ services:
     environment:
       SPECULUM_LISTEN_IP: 0.0.0.0
       SPECULUM_LISTEN_PORT: "8080"
+      SPECULUM_OSV_QUERY_URL: "${SPECULUM_OSV_QUERY_URL:-https://api.osv.dev/v1/query}"
       RUST_LOG: "${RUST_LOG:-speculum=info,tower_http=info}"
     volumes:
       - speculum-data:/app/data

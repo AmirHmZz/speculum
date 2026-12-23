@@ -30,6 +30,7 @@ pub struct Runtime {
     pub settings: Settings,
     pub clients: BTreeMap<String, reqwest::Client>,
     pub downloads: Arc<DownloadLimiter>,
+    pub osv_query_url: reqwest::Url,
 }
 pub struct DownloadLimiter {
     active: Mutex<usize>,
@@ -90,6 +91,7 @@ impl App {
         Self::open_with_clock(dir, Arc::new(SystemClock)).await
     }
     pub async fn open_with_clock(dir: &Path, clock: Arc<dyn Clock>) -> anyhow::Result<Arc<Self>> {
+        let osv_query_url = crate::osv::query_url()?;
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]
         {
@@ -157,6 +159,7 @@ impl App {
                 downloads: Arc::new(DownloadLimiter::new(settings.download_concurrency)),
                 settings,
                 clients,
+                osv_query_url,
             }),
             maintenance: RwLock::new(()),
             config_guard: tokio::sync::Mutex::new(()),
@@ -218,6 +221,7 @@ impl App {
             settings,
             clients,
             downloads,
+            osv_query_url: previous.osv_query_url,
         };
         self.config_changed.notify_one();
         Ok(())

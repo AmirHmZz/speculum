@@ -40,6 +40,7 @@ struct Fixture {
     bad_hash: AtomicBool,
     malformed: AtomicBool,
     seen_auth: AtomicBool,
+    osv_queries: std::sync::Mutex<Vec<Value>>,
     download_gate: std::sync::Mutex<Option<Arc<DownloadGate>>>,
     overrides: std::sync::Mutex<BTreeMap<String, FixtureResponse>>,
 }
@@ -85,10 +86,26 @@ async fn fixture(State(state): State<Arc<Fixture>>, request: Request) -> Respons
     if request.headers().contains_key("authorization") {
         state.seen_auth.store(true, Ordering::SeqCst);
     }
-    if state.offline.load(Ordering::SeqCst) {
+    let osv_request = request.uri().path() == "/v1/query" && request.method() == "POST";
+    if !osv_request && state.offline.load(Ordering::SeqCst) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let path = request.uri().path();
+    if osv_request {
+        let body = axum::body::to_bytes(request.into_body(), 4096)
+            .await
+            .unwrap();
+        let query: Value = serde_json::from_slice(&body).unwrap();
+        let key = query["page_token"]
+            .as_str()
+            .map(|token| format!("/v1/query/{token}"))
+            .unwrap_or_else(|| "/v1/query".into());
+        state.osv_queries.lock().unwrap().push(query);
+        return match state.overrides.lock().unwrap().get(&key).cloned() {
+            Some(response) => (response.status, response.headers, response.body).into_response(),
+            None => axum::Json(json!({})).into_response(),
+        };
+    }
     let override_response = state.overrides.lock().unwrap().get(path).cloned();
     if let Some(FixtureResponse {
         status,
@@ -234,6 +251,7 @@ impl Harness {
             bad_hash: AtomicBool::new(false),
             malformed: AtomicBool::new(false),
             seen_auth: AtomicBool::new(false),
+            osv_queries: std::sync::Mutex::new(Vec::new()),
             download_gate: std::sync::Mutex::new(None),
             overrides: std::sync::Mutex::new(BTreeMap::new()),
         });
@@ -251,6 +269,8 @@ impl Harness {
         let app = App::open_with_clock(dir.path(), clock.clone())
             .await
             .unwrap();
+        app.runtime.write().await.osv_query_url =
+            format!("{}/v1/query", upstream.base).parse().unwrap();
         let hash = speculum::auth::hash_password("admin-password".into())
             .await
             .unwrap();
@@ -3906,8 +3926,8 @@ async fn registry_logging_covers_cache_refresh_failures_and_credentials() {
             ArtifactInput {
                 registry: "pypi",
                 package: "truncated",
-                version: "1",
-                filename: "truncated.whl",
+                version: "1.0",
+                filename: "truncated-1.0-py3-none-any.whl",
                 url: &broken_url,
                 checksums: BTreeMap::new(),
                 sidecar: false,
@@ -3917,7 +3937,10 @@ async fn registry_logging_covers_cache_refresh_failures_and_credentials() {
         .unwrap();
         assert_eq!(
             h.client
-                .get(format!("{}/pypi/files/{}/truncated.whl", h.base, item.id))
+                .get(format!(
+                    "{}/pypi/files/{}/{}",
+                    h.base, item.id, item.filename
+                ))
                 .send()
                 .await
                 .unwrap()
@@ -3956,6 +3979,100 @@ async fn registry_logging_covers_cache_refresh_failures_and_credentials() {
                 &[("registry", kind)]
             ));
         }
+    }
+    .with_subscriber(subscriber)
+    .await;
+}
+
+#[tokio::test]
+async fn osv_checks_exact_versions_on_misses_and_blocks_before_download() {
+    let capture = LogCapture::default();
+    let subscriber = log_subscriber(capture.clone(), "speculum=warn");
+    async {
+        let h = Harness::new(false).await;
+        let pypi = h.pypi().await;
+        let wheel = pypi["files"][1]["url"].as_str().unwrap();
+        let go_path = "/example.org/!module/v2/@v/v2.1.0-beta.1.zip";
+        h.upstream.respond(
+            &format!("/go-proxy{go_path}"),
+            200,
+            &[],
+            "module archive",
+        );
+        let artifacts = [
+            (
+                "npm",
+                "pre-demo",
+                "1.0.0-beta.1+build.7",
+                format!("{}/npm/pre-demo/-/pre-demo-1.0.0-beta.1+build.7.tgz", h.base),
+            ),
+            ("PyPI", "demo", "2.0.0", wheel.into()),
+            (
+                "crates.io",
+                "demo",
+                "1.0.0",
+                format!("{}/cargo/crates/demo/1.0.0/download", h.base),
+            ),
+            (
+                "Go",
+                "example.org/Module/v2",
+                "v2.1.0-beta.1",
+                format!("{}/go{go_path}", h.base),
+            ),
+        ];
+        h.upstream.respond(
+            "/v1/query",
+            200,
+            &[],
+            r#"{"vulns":[{"id":"GHSA-fixture"}],"next_page_token":"second"}"#,
+        );
+        h.upstream.respond(
+            "/v1/query/second",
+            200,
+            &[],
+            r#"{"vulns":[{"id":"MAL-2026-1"}]}"#,
+        );
+        for (ecosystem, name, version, url) in &artifacts {
+            let response = h.client.get(url).send().await.unwrap();
+            assert_eq!(response.status(), 403, "{url}");
+            assert!(response.text().await.unwrap().contains("MAL-2026-1"));
+            let queries = std::mem::take(&mut *h.upstream.osv_queries.lock().unwrap());
+            assert_eq!(
+                queries,
+                [
+                    json!({"package":{"ecosystem":ecosystem,"name":name},"version":version}),
+                    json!({"package":{"ecosystem":ecosystem,"name":name},"version":version,"page_token":"second"}),
+                ]
+            );
+        }
+        assert_eq!(h.upstream.files.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read_dir(h.app.dir.join("artifacts")).unwrap().count(), 0);
+
+        h.upstream.respond("/v1/query", 502, &[], "{}");
+        assert_eq!(h.client.get(wheel).send().await.unwrap().status(), 503);
+        h.upstream.osv_queries.lock().unwrap().clear();
+        h.upstream.respond(
+            "/v1/query",
+            200,
+            &[],
+            r#"{"vulns":[{"id":"GHSA-log-only"},{"id":"MAL-withdrawn","withdrawn":"2026-01-01T00:00:00Z"}]}"#,
+        );
+        for (_, _, _, url) in &artifacts {
+            assert_eq!(h.client.get(url).send().await.unwrap().status(), 200);
+        }
+        assert_eq!(h.upstream.osv_queries.lock().unwrap().len(), 4);
+        assert!(logged(
+            &capture.take(),
+            tracing::Level::WARN,
+            "OSV vulnerability advisory matched",
+            &[("advisory", "GHSA-log-only")]
+        ));
+
+        h.upstream.respond("/v1/query", 502, &[], "{}");
+        for (_, _, _, url) in &artifacts {
+            assert_eq!(h.client.get(url).send().await.unwrap().status(), 200);
+        }
+        assert_eq!(h.upstream.osv_queries.lock().unwrap().len(), 4);
     }
     .with_subscriber(subscriber)
     .await;
