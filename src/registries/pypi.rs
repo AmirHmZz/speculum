@@ -3,6 +3,7 @@ use crate::{
     App,
     cache::{self, ArtifactInput},
     error::{Error, Result},
+    release_age,
 };
 use axum::{
     extract::{Path, State},
@@ -12,7 +13,10 @@ use axum::{
 use reqwest::Url;
 use serde_json::{Value, json};
 use sqlx::Row;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 pub fn normalize(name: &str) -> Result<String> {
     if name.is_empty()
@@ -185,22 +189,43 @@ pub async fn project(
         |bytes, content_type, base| prepare_project(&runtime, &name, bytes, content_type, base),
     )
     .await?;
-    let files = document["files"].as_array_mut().unwrap();
-    for (file, (distribution, metadata)) in files.iter_mut().zip(distributions) {
+    let upstream_files = std::mem::take(document["files"].as_array_mut().unwrap());
+    let mut files = Vec::with_capacity(upstream_files.len());
+    let mut visible_versions = HashSet::new();
+    let mut held_versions = HashSet::new();
+    for (mut file, (distribution, metadata)) in upstream_files.into_iter().zip(distributions) {
         let item = cache::register(&app, &runtime, distribution.input(&name)).await?;
         let link = artifact_link(&runtime, &item);
         if let Some(metadata) = metadata {
             cache::register(&app, &runtime, metadata.input(&name)).await?;
         }
+        let published = release_age::timestamp(file["upload-time"].as_str());
+        if release_age::observe_artifact(&app, &runtime, &item, &name, published)
+            .await?
+            .is_some()
+        {
+            held_versions.insert(item.version);
+            continue;
+        }
+        visible_versions.insert(item.version);
         file["url"] = json!(link);
         // Optional external signatures/attestations are not distribution artifacts.
         if let Some(object) = file.as_object_mut() {
             object.remove("provenance");
             object.remove("gpg-sig");
         }
+        files.push(file);
     }
     app.package("pypi", &name).await?;
     if json {
+        if let Some(versions) = document.get_mut("versions").and_then(Value::as_array_mut) {
+            versions.retain(|version| {
+                version.as_str().is_none_or(|version| {
+                    !held_versions.contains(version) || visible_versions.contains(version)
+                })
+            });
+        }
+        document["files"] = Value::Array(files);
         return Ok(cache::metadata_response(
             serde_json::to_vec(&document).unwrap(),
             content_type,

@@ -176,6 +176,7 @@ impl Harness {
             let config = settings.registries.get_mut(kind).unwrap();
             config.upstream_url = format!("{origin}/up/{kind}/");
             config.auth_required = auth;
+            config.minimum_release_age_days = 0;
         }
         app.save_settings(settings).await.unwrap();
         sqlx::query("INSERT INTO users(id,username,password_hash,must_change_password,enabled,created_at) VALUES('user','alice','unused',0,1,0)").execute(&app.db).await.unwrap();
@@ -347,6 +348,68 @@ async fn alpine_osv_blocks_malware_before_downloading_with_both_index_formats() 
     );
     assert_eq!(h.upstream.osv_queries.lock().unwrap()[4], queries[1]);
     assert!(!h.upstream.seen_auth.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn distro_release_age_keeps_signed_indexes_and_holds_package_downloads() {
+    let h = Harness::new(false).await;
+    let mut settings = h.app.snapshot().await.settings;
+    for kind in ["alpine", "debian"] {
+        settings
+            .registries
+            .get_mut(kind)
+            .unwrap()
+            .minimum_release_age_days = 7;
+    }
+    h.app.save_settings(settings).await.unwrap();
+
+    let v2 = "/alpine/v3.22/main/x86_64";
+    let v3 = "/alpine/v3.23/main/x86_64";
+    let index_contents = [
+        (
+            format!("{v2}/APKINDEX.tar.gz"),
+            apk_v2_index(b"P:demo\nV:1.0-r0\n"),
+        ),
+        (
+            format!("{v3}/Packages.adb"),
+            apk_v3_index("demo", "1.0-r0", "demo"),
+        ),
+        (
+            "/debian/dists/stable/InRelease".to_string(),
+            b"signed release".to_vec(),
+        ),
+    ];
+    for (path, bytes) in index_contents {
+        h.body(&path, bytes.clone());
+        assert_eq!(h.get(&path).await.bytes().await.unwrap(), bytes);
+    }
+    let packages = [
+        format!("{v2}/demo-1.0-r0.apk"),
+        format!("{v3}/demo-1.0-r0.apk"),
+        "/debian/pool/main/d/demo/demo_1.0_amd64.deb".to_string(),
+        "/debian/pool/main/d/demo/demo_1.0.dsc".to_string(),
+    ];
+    for path in &packages {
+        h.body(path, "package bytes");
+        let response = h.get(path).await;
+        assert_eq!(response.status(), 403, "{path}");
+        assert!(response.text().await.unwrap().contains("release age hold"));
+    }
+    assert_eq!(h.upstream.package_gets.load(Ordering::SeqCst), 0);
+
+    let mut settings = h.app.snapshot().await.settings;
+    settings
+        .registries
+        .get_mut("alpine")
+        .unwrap()
+        .release_age_exceptions = vec![packages[0].strip_prefix("/alpine/").unwrap().into()];
+    h.app.save_settings(settings).await.unwrap();
+    assert_eq!(h.get(&packages[0]).await.status(), 200);
+    assert_eq!(h.get(&packages[1]).await.status(), 403);
+    h.clock.0.fetch_add(7 * 86_400, Ordering::SeqCst);
+    for path in packages {
+        assert_eq!(h.get(&path).await.text().await.unwrap(), "package bytes");
+    }
 }
 
 #[tokio::test]

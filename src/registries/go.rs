@@ -289,7 +289,7 @@ mod tests {
         .unwrap();
         tokio::fs::write(item.path(&app), contents).await.unwrap();
         sqlx::query("UPDATE artifacts SET downloaded_at=?,size=?,content_type=? WHERE id=?")
-            .bind(app.now())
+            .bind(app.now() - 7 * 86_400)
             .bind(contents.len() as i64)
             .bind(TEXT)
             .bind(item.id)

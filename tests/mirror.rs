@@ -292,6 +292,7 @@ impl Harness {
             let config = settings.registries.get_mut(kind).unwrap();
             config.upstream_url = format!("{}/{path}/", upstream.base);
             config.auth_required = auth_required;
+            config.minimum_release_age_days = 0;
         }
         app.save_settings(settings).await.unwrap();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -352,6 +353,246 @@ impl Harness {
         (cookie, body["csrf_token"].as_str().unwrap().into())
     }
 }
+#[tokio::test]
+async fn admin_release_age_filters_npm_and_applies_to_cached_tarballs() {
+    let h = Harness::new(false).await;
+    let dist = json!({
+        "tarball": format!("{}/files/demo.tgz", h.upstream.base),
+        "shasum": format!("{:x}", sha1::Sha1::digest(b"fixture archive")),
+    });
+    h.upstream.respond(
+        "/npm/demo",
+        200,
+        &[("content-type", "application/json")],
+        json!({
+            "name": "demo",
+            "dist-tags": {"latest":"2.0.0", "previous":"1.0.0", "next":"2.0.0"},
+            "versions": {
+                "1.0.0": {"version":"1.0.0","dist": dist},
+                "2.0.0": {"version":"2.0.0","dist": dist},
+            },
+            "time": {"created":"2023-10-01T00:00:00Z", "1.0.0":"2023-11-01T00:00:00Z",
+                     "2.0.0":"2023-11-13T22:13:20Z"},
+        })
+        .to_string(),
+    );
+    let old = format!("{}/npm/demo/-/demo-1.0.0.tgz", h.base);
+    let new = format!("{}/npm/demo/-/demo-2.0.0.tgz", h.base);
+    assert_eq!(h.client.get(&new).send().await.unwrap().status(), 200);
+
+    let (cookie, csrf) = h.login().await;
+    let settings_url = format!("{}/api/admin/settings", h.base);
+    let mut settings: Value = h
+        .client
+        .get(&settings_url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        settings["registries"]["debian"]["minimum_release_age_days"],
+        7
+    );
+    settings["registries"]["npm"]["minimum_release_age_days"] = json!(7);
+    let response = h
+        .client
+        .put(&settings_url)
+        .header("cookie", &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        response.status().is_success(),
+        "{}",
+        response.text().await.unwrap()
+    );
+
+    let document: Value = h
+        .client
+        .get(format!("{}/npm/demo", h.base))
+        .header("accept", "application/vnd.npm.install-v1+json")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        document["dist-tags"],
+        json!({"latest":"1.0.0","previous":"1.0.0"})
+    );
+    assert!(document["versions"].get("2.0.0").is_none());
+    assert!(document["time"].get("2.0.0").is_none());
+    assert_eq!(h.client.head(&new).send().await.unwrap().status(), 403);
+    let blocked = h.client.get(&new).send().await.unwrap();
+    assert_eq!(blocked.status(), 403);
+    assert!(blocked.text().await.unwrap().contains("release age hold"));
+    assert_eq!(h.upstream.files.load(Ordering::SeqCst), 1);
+    assert_eq!(h.client.get(&old).send().await.unwrap().status(), 200);
+
+    settings["registries"]["npm"]["minimum_release_age_days"] = json!(1);
+    let response = h
+        .client
+        .put(&settings_url)
+        .header("cookie", &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        response.status().is_success(),
+        "{}",
+        response.text().await.unwrap()
+    );
+    assert_eq!(h.client.get(&new).send().await.unwrap().status(), 200);
+    assert_eq!(h.upstream.files.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn release_age_uses_pypi_file_upload_times_and_cargo_publication_times() {
+    let h = Harness::new(false).await;
+    let mut settings = h.app.snapshot().await.settings;
+    for kind in ["pypi", "cargo"] {
+        settings
+            .registries
+            .get_mut(kind)
+            .unwrap()
+            .minimum_release_age_days = 7;
+    }
+    h.app.save_settings(settings).await.unwrap();
+    let checksum = format!("{:x}", Sha256::digest(b"fixture archive"));
+    let old = "2023-11-01T00:00:00Z";
+    let new = "2023-11-13T22:13:20Z";
+    let published_wheel = "demo-1.0.0-py3-none-any.whl";
+    let delayed_wheel = "demo-1.0.0-py3-none-win_amd64.whl";
+    let delayed_sdist = "demo-2.0.0.tar.gz";
+    h.upstream.respond(
+        "/simple/demo/",
+        200,
+        &[("content-type", "application/vnd.pypi.simple.v1+json")],
+        json!({"meta":{"api-version":"1.1"},"name":"demo","versions":["1.0.0","2.0.0"],
+        "files": [
+            {"filename":published_wheel,"url":format!("{}/files/old.whl", h.upstream.base),
+             "hashes":{"sha256":checksum},"upload-time":old},
+            {"filename":delayed_wheel,"url":format!("{}/files/new.whl", h.upstream.base),
+             "hashes":{"sha256":checksum},"upload-time":new,"core-metadata":true},
+            {"filename":delayed_sdist,"url":format!("{}/files/new.tar.gz", h.upstream.base),
+             "hashes":{"sha256":checksum},"upload-time":new},
+        ]})
+        .to_string(),
+    );
+    let project = h.pypi().await;
+    assert_eq!(project["files"].as_array().unwrap().len(), 1);
+    assert_eq!(project["files"][0]["filename"], published_wheel);
+    assert_eq!(project["versions"], json!(["1.0.0"]));
+    let id: String = sqlx::query_scalar("SELECT id FROM artifacts WHERE filename=?")
+        .bind(delayed_wheel)
+        .fetch_one(&h.app.db)
+        .await
+        .unwrap();
+    for filename in [
+        delayed_wheel.to_string(),
+        format!("{delayed_wheel}.metadata"),
+    ] {
+        let response = h
+            .client
+            .get(format!("{}/pypi/files/{id}/{filename}", h.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403, "{}", response.text().await.unwrap());
+    }
+
+    let index =
+        |version, time| json!({"name":"demo", "vers":version, "cksum":checksum, "pubtime":time});
+    let mature_entry = index("1.0.0", old);
+    h.upstream.respond(
+        "/index/de/mo/demo",
+        200,
+        &[("content-type", "text/plain")],
+        format!("{mature_entry}\n{}\n", index("2.0.0", new)),
+    );
+    let response = h
+        .client
+        .get(format!("{}/cargo/index/de/mo/demo", h.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), format!("{mature_entry}\n"));
+    for (version, status) in [("1.0.0", 200), ("2.0.0", 403)] {
+        let response = h
+            .client
+            .get(format!("{}/cargo/crates/demo/{version}/download", h.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            status,
+            "{}",
+            response.text().await.unwrap()
+        );
+    }
+    assert_eq!(h.upstream.files.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn go_release_age_shares_first_seen_and_exceptions_preserve_malware_blocks() {
+    let h = Harness::new(false).await;
+    let mut settings = h.app.snapshot().await.settings;
+    settings
+        .registries
+        .get_mut("go")
+        .unwrap()
+        .minimum_release_age_days = 7;
+    h.app.save_settings(settings).await.unwrap();
+    let module = "example.org/demo";
+    for (suffix, body) in [
+        ("mod", "module example.org/demo\n"),
+        ("zip", "fixture archive"),
+    ] {
+        h.upstream.respond(
+            &format!("/go-proxy/{module}/@v/v1.0.0.{suffix}"),
+            200,
+            &[],
+            body,
+        );
+    }
+    let version = format!("{}/go/{module}/@v/v1.0.0", h.base);
+    let module_file = format!("{version}.mod");
+    let archive = format!("{version}.zip");
+    assert_eq!(
+        h.client.head(&module_file).send().await.unwrap().status(),
+        403
+    );
+    h.clock.0.fetch_add(7 * 86_400 - 1, Ordering::SeqCst);
+    assert_eq!(h.client.get(&archive).send().await.unwrap().status(), 403);
+    h.clock.0.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(h.client.get(&archive).send().await.unwrap().status(), 200);
+
+    let mut settings = h.app.snapshot().await.settings;
+    let config = settings.registries.get_mut("go").unwrap();
+    config.minimum_release_age_days = 9;
+    config.release_age_exceptions = vec![format!("{module}@v1.0.0")];
+    h.app.save_settings(settings).await.unwrap();
+    assert_eq!(h.client.get(&archive).send().await.unwrap().status(), 200);
+    h.upstream.respond(
+        "/v1/query",
+        200,
+        &[("content-type", "application/json")],
+        json!({"vulns":[{"id":"MAL-2023-12345"}]}).to_string(),
+    );
+    let blocked = h.client.get(&module_file).send().await.unwrap();
+    assert_eq!(blocked.status(), 403);
+    assert!(blocked.text().await.unwrap().contains("MAL-2023-12345"));
+}
+
 #[tokio::test]
 async fn go_module_proxy_caches_resources_and_requires_tokens() {
     let h = Harness::new(true).await;
@@ -2519,6 +2760,7 @@ async fn dashboard_reads_share_global_inventory_and_keep_mutations_admin_only() 
     let debian = settings.registries.get_mut("debian").unwrap();
     debian.upstream_url = format!("{}/files/", h.upstream.base);
     debian.auth_required = false;
+    debian.minimum_release_age_days = 0;
     h.app.save_settings(settings).await.unwrap();
     let metadata = h.pypi().await;
     let url = metadata["files"][0]["url"].as_str().unwrap();

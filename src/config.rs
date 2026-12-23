@@ -43,6 +43,13 @@ pub struct RegistrySettings {
     pub proxy: Option<ProxySettings>,
     pub cache_lifetime_seconds: Option<u64>,
     pub metadata_freshness_seconds: u64,
+    #[serde(default = "default_minimum_release_age_days")]
+    pub minimum_release_age_days: u16,
+    #[serde(default)]
+    pub release_age_exceptions: Vec<String>,
+}
+fn default_minimum_release_age_days() -> u16 {
+    7
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -111,6 +118,8 @@ impl Default for Settings {
                     proxy: None,
                     cache_lifetime_seconds: None,
                     metadata_freshness_seconds: 300,
+                    minimum_release_age_days: default_minimum_release_age_days(),
+                    release_age_exceptions: Vec::new(),
                 },
             )
         })
@@ -190,7 +199,7 @@ impl Settings {
                 "Timeouts/cleanup must be 1–4294967295 seconds, concurrency 1–256, session lifetime 60–2592000 seconds",
             ));
         }
-        for config in self.registries.values() {
+        for (kind, config) in &self.registries {
             http_url(&config.upstream_url)?;
             if config.cache_lifetime_seconds == Some(0)
                 || config
@@ -199,6 +208,33 @@ impl Settings {
                 || config.metadata_freshness_seconds > i64::MAX as u64
             {
                 return Err(Error::bad("Invalid cache duration; use null for forever"));
+            }
+            if config.minimum_release_age_days > 3650 {
+                return Err(Error::bad("Minimum release age must be 0–3650 days"));
+            }
+            if config.release_age_exceptions.len() > 1000
+                || config.release_age_exceptions.iter().any(|entry| {
+                    if entry.is_empty()
+                        || entry.len() > 512
+                        || entry.chars().any(|ch| ch.is_control())
+                        || entry.trim() != entry
+                    {
+                        return true;
+                    }
+                    if is_distro(kind) {
+                        return !crate::release_age::is_distro_package_path(kind, entry)
+                            || entry.split('/').any(|part| matches!(part, "" | "." | ".."));
+                    }
+                    !entry.rsplit_once('@').is_some_and(|(name, version)| {
+                        !name.is_empty()
+                            && !version.is_empty()
+                            && !version.contains(['*', '/', '\\', '?', ' '])
+                    })
+                })
+            {
+                return Err(Error::bad(
+                    "Release age exceptions must be exact package@version entries or repository package paths",
+                ));
             }
             for host in &config.allowed_artifact_hosts {
                 if host.is_empty() || host.contains(['/', ':', '@', '*', ' ']) {

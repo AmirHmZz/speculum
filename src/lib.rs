@@ -7,6 +7,7 @@ pub mod db;
 pub mod error;
 pub mod osv;
 pub mod registries;
+mod release_age;
 pub mod stats;
 pub mod user;
 pub mod web;

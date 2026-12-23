@@ -259,6 +259,7 @@ pub async fn resource(
         if !complete || !cached.fresh(&app, &latest, &item, forced(&headers)) {
             if method == Method::HEAD {
                 crate::osv::ensure_allowed(&app, &item.id).await?;
+                crate::release_age::ensure_allowed(&app, &latest, &item).await?;
                 let response = head(&latest, &item).await;
                 match response {
                     Ok(response) => return Ok(response),
@@ -277,6 +278,7 @@ pub async fn resource(
                 let result = async {
                     if !sidecar {
                         crate::osv::check(&app, &latest, &item).await?;
+                        crate::release_age::ensure_allowed(&app, &latest, &item).await?;
                     }
                     let log = cache::FetchLog::new(
                         &kind,

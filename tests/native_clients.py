@@ -274,6 +274,7 @@ def main():
             settings["public_base_url"] = base
             for kind, path in [("pypi", "simple"), ("npm", "npm"), ("cargo", "index")]:
                 settings["registries"][kind]["upstream_url"] = f"{upstream.base}/{path}/"
+                settings["registries"][kind]["minimum_release_age_days"] = 0
                 settings["registries"][kind]["metadata_freshness_seconds"] = 0
             call(base, "/api/admin/settings", "PUT", settings, cookie, csrf)
             user, _ = call(base, "/api/admin/users", "POST", {"username": "developer", "enabled": True}, cookie, csrf)

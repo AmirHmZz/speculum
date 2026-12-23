@@ -37,7 +37,7 @@ pub struct Artifact {
     pub content_type: Option<String>,
     pub is_sidecar: bool,
     #[serde(skip)]
-    npm_integrity: Option<NpmIntegrity>,
+    pub(crate) npm_integrity: Option<NpmIntegrity>,
     #[serde(skip)]
     body_sha256: Option<String>,
 }
@@ -99,6 +99,17 @@ pub struct ArtifactInput<'a> {
     pub checksums: BTreeMap<String, String>,
     pub sidecar: bool,
 }
+pub(crate) fn artifact_key(
+    registry: &str,
+    upstream: &str,
+    package: &str,
+    version: &str,
+    filename: &str,
+) -> String {
+    crate::auth::digest(
+        &serde_json::to_string(&(registry, upstream, package, version, filename)).unwrap(),
+    )
+}
 pub async fn register(app: &App, runtime: &Runtime, input: ArtifactInput<'_>) -> Result<Artifact> {
     register_with_integrity(app, runtime, input, None).await
 }
@@ -128,9 +139,7 @@ pub(crate) async fn register_with_integrity(
         sidecar,
     } = input;
     let identity = &runtime.settings.registries[registry].upstream_url;
-    let key = crate::auth::digest(
-        &serde_json::to_string(&(registry, identity, package, version, filename)).unwrap(),
-    );
+    let key = artifact_key(registry, identity, package, version, filename);
     let select = format!("{ARTIFACT_SELECT} WHERE a.key=?");
     let serialized = serde_json::to_string(&checksums).unwrap();
     let row = if let Some(row) = sqlx::query(&select)
@@ -527,6 +536,7 @@ async fn download(
 ) -> Result<()> {
     let _permit = runtime.downloads.acquire().await;
     crate::osv::check(app, runtime, artifact).await?;
+    crate::release_age::ensure_allowed(app, runtime, artifact).await?;
     let fetch = FetchLog::new(&artifact.registry, "artifact", Method::GET, &artifact.url);
     let mut status = None;
     let mut transferred = 0;
@@ -924,6 +934,7 @@ pub(crate) async fn serve_attempt(
     tracing::debug!(registry=kind, resource_kind="artifact", artifact_id=id, filename=%item.filename, version=%item.version, cache=if valid { "hit" } else { "miss" }, "Cache outcome");
     if method == Method::HEAD && !valid {
         crate::osv::ensure_allowed(&app, &item.id).await?;
+        crate::release_age::ensure_allowed(&app, &runtime, &item).await?;
         drop(lease);
         let fetch = FetchLog::new(kind, "artifact", Method::HEAD, &item.url);
         let response = upstream(
@@ -1068,6 +1079,7 @@ pub(crate) async fn cached_response(
     descriptor: FileDescriptor,
 ) -> Result<Response> {
     crate::osv::ensure_allowed(&app, &item.id).await?;
+    crate::release_age::ensure_allowed(&app, &app.snapshot().await, &item).await?;
     let FileDescriptor {
         path,
         etag,

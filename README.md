@@ -442,6 +442,25 @@ shows counts by severity for cached versions, deduplicating records with the sam
 CVE alias. Package details show advisory IDs, affected versions, and malware
 blocks.
 
+Under **Settings → Registry settings**, administrators can set **Minimum release
+age (days)** independently for each registry. The default is 7 days, including
+for existing configurations. Set 0 to disable the hold. **Release age
+exceptions** accepts exact `package@version` entries for npm, PyPI, Cargo, and
+Go, or archive-relative package paths for APT and Alpine. OSV malware blocks
+still apply to exceptions.
+
+Speculum uses npm publish times, PyPI file upload times, and Cargo index publish
+times when available. It remembers the first time it sees an artifact when a
+publish time is unavailable, including for Go, APT, and Alpine. For artifacts
+already cached on upgrade, the previous download time can establish an earlier
+observation. Go manifests and ZIPs share the same hold for a module version.
+
+npm, PyPI, and Cargo metadata omit held releases or files, so resolvers can
+choose an eligible version. Speculum serves Go metadata and signed APT and
+Alpine indexes unchanged. A direct request for a held file, including a cache
+hit, returns HTTP 403 with the eligibility time. Files already in the cache can
+be served again once they qualify under the current settings.
+
 - Metadata requests never prefetch package archives. Clients resolve normal
   dependencies, and each requested artifact is cached independently, including
   Go module manifests and ZIP files. Python metadata sidecars are downloaded

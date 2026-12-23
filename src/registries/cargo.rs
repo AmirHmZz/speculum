@@ -3,6 +3,7 @@ use crate::{
     App,
     cache::{self, ArtifactInput},
     error::{Error, Result},
+    release_age::{self, Release},
 };
 use axum::{
     extract::{Path, State},
@@ -57,6 +58,11 @@ pub async fn index(
         "text/plain",
     )
     .await?;
+    let bytes = if runtime.settings.registries["cargo"].minimum_release_age_days > 0 {
+        eligible_index(&app, &runtime, name, &bytes).await?
+    } else {
+        bytes
+    };
     app.package("cargo", name).await?;
     Ok(cache::metadata_response(
         bytes,
@@ -65,6 +71,61 @@ pub async fn index(
         &method,
     ))
 }
+
+async fn eligible_index(
+    app: &App,
+    runtime: &crate::app::Runtime,
+    name: &str,
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let upstream = &runtime.settings.registries["cargo"].upstream_url;
+    let index = std::str::from_utf8(bytes).map_err(|_| Error::upstream("Invalid crate index"))?;
+    let mut visible = Vec::with_capacity(bytes.len());
+    for line in index.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            visible.extend_from_slice(line.as_bytes());
+            continue;
+        }
+        let entry: Value =
+            serde_json::from_str(line).map_err(|_| Error::upstream("Invalid crate index entry"))?;
+        let version = entry["vers"]
+            .as_str()
+            .ok_or_else(|| Error::upstream("Missing crate version"))?;
+        let checksum = entry["cksum"]
+            .as_str()
+            .ok_or_else(|| Error::upstream("Missing crate checksum"))?;
+        let download_name = entry["name"].as_str().unwrap_or(name);
+        let filename = format!("{download_name}-{version}.crate");
+        let checksums = BTreeMap::from([("sha256".into(), checksum.into())]);
+        let published = release_age::timestamp(entry["pubtime"].as_str());
+        let observed_at = if published.is_none() {
+            sqlx::query_scalar("SELECT downloaded_at FROM artifacts WHERE key=? AND checksums=? AND downloaded_at IS NOT NULL")
+                .bind(cache::artifact_key("cargo", upstream, name, version, &filename))
+                .bind(serde_json::to_string(&checksums).unwrap())
+                .fetch_optional(&app.db)
+                .await?
+        } else {
+            None
+        };
+        let release = Release {
+            registry: "cargo",
+            upstream,
+            name,
+            version,
+            filename: &filename,
+            checksums: &checksums,
+            npm_integrity: None,
+        };
+        if release_age::eligible_at(app, runtime, release, observed_at, published)
+            .await?
+            .is_none()
+        {
+            visible.extend_from_slice(line.as_bytes());
+        }
+    }
+    Ok(visible)
+}
+
 pub async fn download(
     State(app): State<Arc<App>>,
     Path((name, version)): Path<(String, String)>,
@@ -159,6 +220,14 @@ pub async fn download(
             checksums: BTreeMap::from([("sha256".into(), checksum.into())]),
             sidecar: false,
         },
+    )
+    .await?;
+    release_age::observe_artifact(
+        &app,
+        &runtime,
+        &item,
+        &name.to_ascii_lowercase(),
+        release_age::timestamp(entry["pubtime"].as_str()),
     )
     .await?;
     drop(project);

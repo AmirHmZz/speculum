@@ -26,6 +26,8 @@ export interface RegistryConfig {
   proxy: ProxyConfig | null
   cache_lifetime_seconds: number | null
   metadata_freshness_seconds: number
+  minimum_release_age_days: number
+  release_age_exceptions: string[]
 }
 export interface Settings {
   public_base_url: string

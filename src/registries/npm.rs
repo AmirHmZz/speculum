@@ -4,6 +4,7 @@ use crate::{
     app::Runtime,
     cache::{self, Artifact, ArtifactInput},
     error::{Error, Result},
+    release_age,
 };
 use axum::{
     body::{Body, Bytes},
@@ -12,7 +13,10 @@ use axum::{
     response::Response,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 const INSTALL_JSON: &str = "application/vnd.npm.install-v1+json";
 
@@ -83,16 +87,58 @@ pub async fn metadata(
         "application/json"
     };
     let mut document = package_document(&app, &runtime, &name, accept, false).await?;
-    let versions = document["versions"].as_object_mut().unwrap();
-    for (version, data) in versions {
+    let versions = std::mem::take(document["versions"].as_object_mut().unwrap());
+    let mut visible = serde_json::Map::new();
+    let mut held = HashSet::new();
+    for (version, mut data) in versions {
         let dist = data
             .get_mut("dist")
             .and_then(Value::as_object_mut)
             .ok_or_else(|| Error::upstream("Missing npm distribution"))?;
         let filename = format!("{}-{version}.tgz", name.rsplit('/').next().unwrap());
-        let item = register_dist(&app, &runtime, &name, version, &filename, dist).await?;
+        let item = register_dist(&app, &runtime, &name, &version, &filename, dist).await?;
+        let published = release_age::timestamp(document["time"][&version].as_str());
+        if release_age::observe_artifact(&app, &runtime, &item, &name, published)
+            .await?
+            .is_some()
+        {
+            held.insert(version);
+            continue;
+        }
         dist.insert("tarball".into(), json!(artifact_link(&runtime, &item)));
+        visible.insert(version, data);
     }
+    if !held.is_empty() {
+        if let Some(tags) = document.get_mut("dist-tags").and_then(Value::as_object_mut) {
+            let held_latest = tags
+                .get("latest")
+                .and_then(Value::as_str)
+                .filter(|version| held.contains(*version))
+                .and_then(|version| semver::Version::parse(version).ok());
+            tags.retain(|_, version| version.as_str().is_none_or(|v| !held.contains(v)));
+            if let Some(held_latest) = held_latest
+                && let Some((latest, _)) = visible
+                    .keys()
+                    .filter_map(|version| {
+                        semver::Version::parse(version)
+                            .ok()
+                            .map(|parsed| (version, parsed))
+                    })
+                    .filter(|(_, version)| {
+                        version.pre.is_empty() && version.cmp_precedence(&held_latest).is_lt()
+                    })
+                    .max_by(|(_, a), (_, b)| a.cmp_precedence(b))
+            {
+                tags.insert("latest".into(), json!(latest));
+            }
+        }
+        if let Some(times) = document.get_mut("time").and_then(Value::as_object_mut) {
+            for version in held {
+                times.remove(&version);
+            }
+        }
+    }
+    document["versions"] = Value::Object(visible);
     app.package("npm", &name).await?;
     if let Some(version) = version {
         let resolved = document
@@ -170,6 +216,11 @@ async fn package_document(
     accept: &str,
     force: bool,
 ) -> Result<Value> {
+    let accept = if runtime.settings.registries["npm"].minimum_release_age_days > 0 {
+        "application/json"
+    } else {
+        accept
+    };
     let url = join(
         &runtime.settings.registries["npm"].upstream_url,
         &encode(name),
@@ -257,7 +308,10 @@ async fn resolve_tarball(
         .ok_or_else(Error::not_found)?["dist"]
         .as_object()
         .unwrap();
-    register_dist(app, runtime, name, version, filename, dist).await
+    let item = register_dist(app, runtime, name, version, filename, dist).await?;
+    let published = release_age::timestamp(document["time"][version].as_str());
+    release_age::observe_artifact(app, runtime, &item, name, published).await?;
+    Ok(item)
 }
 
 pub(crate) async fn serve_tarball(

@@ -87,6 +87,8 @@ export function SettingsPage({
               ...settings.registries[kind],
               allowed_artifact_hosts:
                 settings.registries[kind].allowed_artifact_hosts.filter(Boolean),
+              release_age_exceptions:
+                settings.registries[kind].release_age_exceptions.map((entry) => entry.trim()).filter(Boolean),
             },
           ]),
         ),
@@ -154,7 +156,7 @@ export function SettingsPage({
           <CardHeader className="settings-registry-heading">
             <div>
               <CardTitle>Registry settings</CardTitle>
-              <CardDescription>Configure access, upstream connectivity, and cache retention.</CardDescription>
+              <CardDescription>Configure access, package age, upstream connectivity, and cache retention.</CardDescription>
             </div>
             <RegistrySelect value={tab} onValueChange={(kind) => setTab(kind as Registry)} allowAll={false} />
           </CardHeader>
@@ -212,6 +214,27 @@ export function SettingsPage({
                 onValueChange={(value) => registry('metadata_freshness_seconds', value ?? 0)}
               />
             </div>
+            <div className="form-divider" />
+            <NumberField
+              label="Minimum release age (days)"
+              hint="Defaults to 7 days. Set 0 to disable the release hold for this registry."
+              min={0}
+              max={3650}
+              required
+              value={config.minimum_release_age_days}
+              onValueChange={(value) => registry('minimum_release_age_days', value ?? 0)}
+            />
+            <Field
+              label="Release age exceptions"
+              hint={tab === 'alpine' || tab.startsWith('debian') || tab.startsWith('ubuntu')
+                ? 'Comma-separated repository package paths. Malware blocks still apply.'
+                : 'Comma-separated exact package@version entries. Malware blocks still apply.'}
+            >
+              <Input
+                value={config.release_age_exceptions.join(',')}
+                onChange={(e) => registry('release_age_exceptions', e.target.value.split(','))}
+              />
+            </Field>
             <div className="form-divider" />
             <Toggle
               label="Use an upstream proxy"

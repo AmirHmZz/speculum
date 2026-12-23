@@ -195,6 +195,7 @@ def main():
         origin = f"http://127.0.0.1:{upstream.server_port}"
         for kind in ["debian", "debian-security", "ubuntu", "ubuntu-security", "ubuntu-ports", "alpine"]:
             settings["registries"][kind]["upstream_url"] = f"{origin}/{'apk' if kind == 'alpine' else 'apt'}/"
+            settings["registries"][kind]["minimum_release_age_days"] = 0
         call(local_base, "/api/admin/settings", "PUT", settings, cookie, csrf)
         user, _ = call(local_base, "/api/admin/users", "POST", {"username": "distro-user", "enabled": True}, cookie, csrf)
         token, _ = call(local_base, f"/api/admin/users/{user['id']}/tokens", "POST", {"name": "native-distro-client"}, cookie, csrf)
