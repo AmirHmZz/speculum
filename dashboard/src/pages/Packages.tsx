@@ -12,7 +12,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useState } from 'react'
-import { api, labels, registries, isDistro, type Artifact, type DashboardRole, type Package } from '../api'
+import { api, labels, registries, isDistro, type Artifact, type DashboardRole, type Package, type PackageSecurity } from '../api'
 import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
@@ -86,6 +86,7 @@ export function Packages({ role = 'admin', initialRegistry = '' }: {
               <TableHead>Package</TableHead>
               <TableHead>Registry</TableHead>
               <TableHead>Versions</TableHead>
+              <TableHead>Vulnerabilities</TableHead>
               <TableHead>Storage</TableHead>
               <TableHead>Requests</TableHead>
               <TableHead>Hit rate</TableHead>
@@ -106,6 +107,7 @@ export function Packages({ role = 'admin', initialRegistry = '' }: {
                   <span className={`registry-tag ${item.registry}`}>{labels[item.registry]}</span>
                 </TableCell>
                 <TableCell>{isDistro(item.registry) ? '—' : number(item.versions)}</TableCell>
+                <TableCell><SeverityCounts security={item.security} /></TableCell>
                 <TableCell>{bytes(item.stored_bytes)}</TableCell>
                 <TableCell>{number(item.requests)}</TableCell>
                 <TableCell>
@@ -185,9 +187,69 @@ export function Packages({ role = 'admin', initialRegistry = '' }: {
     </>
   )
 }
+const severityNames = ['Unrated or none', 'Low', 'Medium', 'High', 'Critical']
+const severityOrder = [4, 3, 2, 1, 0]
+
+function SeverityCounts({ security }: { security?: PackageSecurity }) {
+  if (!security || security.checked_at === null) return <span className="muted text-xs">Awaiting scan</span>
+  return (
+    <div className="security-summary">
+      <span className="severity-counts" aria-label="Vulnerabilities by severity">
+        {severityOrder.map((level) => {
+          const label = `${severityNames[level]}: ${number(security.counts[level])}`
+          return <span key={level} data-level={level} data-empty={!security.counts[level]}
+            title={label} aria-label={label}>{number(security.counts[level])}</span>
+        })}
+      </span>
+      {security.blocked && <span className="security-blocked">Malware blocked</span>}
+    </div>
+  )
+}
+
+function PackageAdvisories({ security }: { security: PackageSecurity }) {
+  return (
+    <Card className="version-card">
+      <CardHeader>
+        <div className="section-heading">
+          <div>
+            <CardTitle>OSV advisories</CardTitle>
+            {security.checked_at !== null && <p className="muted text-xs mt-1">Last checked {date(security.checked_at)}</p>}
+          </div>
+          <SeverityCounts security={security} />
+        </div>
+      </CardHeader>
+      <CardContent>
+        {security.versions?.filter((version) => version.malware || version.findings.length > 0).map((version) => (
+          <details className="security-version" key={`${version.ecosystem}/${version.name}/${version.version}`}>
+            <summary>
+              {version.name} {version.version} <span className="muted">· {version.ecosystem}</span>
+              {' · '}{number(version.findings.length)} {version.findings.length === 1 ? 'advisory' : 'advisories'}
+            </summary>
+            <ul className="security-findings">
+              {version.malware && <li><AdvisoryLink id={version.malware} /><span className="security-blocked">Malware blocked</span></li>}
+              {version.findings.map((finding) => (
+                <li key={finding.id}>
+                  <AdvisoryLink id={finding.advisory} label={finding.id} />
+                  <span>{severityNames[finding.severity] ?? severityNames[0]}</span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        ))}
+        {security.checked_at !== null && !security.blocked && security.counts.every((count) => count === 0) &&
+          <p className="muted text-sm">OSV reported no matching advisories.</p>}
+      </CardContent>
+    </Card>
+  )
+}
+
+function AdvisoryLink({ id, label = id }: { id: string; label?: string }) {
+  return <a href={`https://osv.dev/vulnerability/${encodeURIComponent(id)}`} target="_blank" rel="noreferrer">{label}</a>
+}
+
 function PackageDetails({ id, onBack, role }: { id: string; onBack: () => void; role: DashboardRole }) {
   const [revision, setRevision] = useState(0)
-  const result = useData<{ package: Package; artifacts: Artifact[] }>(`/packages/${id}`, revision, role)
+  const result = useData<{ package: Package; artifacts: Artifact[]; security: PackageSecurity }>(`/packages/${id}`, revision, role)
   const confirm = useConfirm()
   if (!result.data) return result.loading ? <Loading /> : <ErrorMessage message={result.error} />
   const item = result.data.package
@@ -248,6 +310,7 @@ function PackageDetails({ id, onBack, role }: { id: string; onBack: () => void; 
           detail={`${number(item.failures)} failed downloads`}
         />
       </Card>
+      {result.data.security && <PackageAdvisories security={result.data.security} />}
       {versions.length === 0 && (
         <Card>
           <div className="empty">

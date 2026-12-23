@@ -2,10 +2,11 @@ use axum::{
     Router,
     body::Body,
     extract::{Request, State},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use bytes::Bytes;
 use reqwest::{Client, Method};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
 use speculum::{App, app::Clock, config::DISTROS};
 use sqlx::Row;
@@ -29,11 +30,15 @@ impl Clock for TestClock {
 struct Upstream {
     bodies: Mutex<HashMap<String, Bytes>>,
     calls: AtomicUsize,
+    package_gets: AtomicUsize,
     heads: AtomicUsize,
     conditional: AtomicUsize,
     status: AtomicU16,
     interrupted: AtomicBool,
     seen_auth: AtomicBool,
+    osv_queries: Mutex<Vec<Value>>,
+    osv_unavailable: AtomicBool,
+    osv_malware: AtomicBool,
     refresh_gate: Mutex<Option<Arc<RefreshGate>>>,
 }
 
@@ -47,10 +52,36 @@ async fn upstream(State(state): State<Arc<Upstream>>, request: Request) -> Respo
     if request.headers().contains_key("authorization") {
         state.seen_auth.store(true, Ordering::SeqCst);
     }
+    if request.uri().path() == "/osv" && request.method() == Method::POST {
+        let body = axum::body::to_bytes(request.into_body(), 4096)
+            .await
+            .unwrap();
+        state
+            .osv_queries
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(&body).unwrap());
+        return if state.osv_unavailable.load(Ordering::SeqCst) {
+            axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+        } else if state.osv_malware.load(Ordering::SeqCst) {
+            axum::Json(json!({"vulns":[{"id":"MAL-test"},{"id":"CVE-test"}]})).into_response()
+        } else {
+            axum::Json(json!({"vulns":[{"id":"CVE-test"},{
+                "id":"MAL-withdrawn","withdrawn":"2026-01-01T00:00:00Z"
+            }]}))
+            .into_response()
+        };
+    }
     if request.method() == Method::HEAD {
         state.heads.fetch_add(1, Ordering::SeqCst);
     } else {
         state.calls.fetch_add(1, Ordering::SeqCst);
+        if [".apk", ".deb", ".udeb"]
+            .iter()
+            .any(|suffix| request.uri().path().ends_with(suffix))
+        {
+            state.package_gets.fetch_add(1, Ordering::SeqCst);
+        }
     }
     let status = state.status.load(Ordering::SeqCst);
     if status != 0 {
@@ -139,6 +170,7 @@ impl Harness {
         let app = App::open_with_clock(dir.path(), clock.clone())
             .await
             .unwrap();
+        app.runtime.write().await.osv_query_url = format!("{origin}/osv").parse().unwrap();
         let mut settings = app.snapshot().await.settings;
         for kind in DISTROS {
             let config = settings.registries.get_mut(kind).unwrap();
@@ -186,6 +218,271 @@ impl Harness {
     fn advance(&self) {
         self.clock.0.fetch_add(301, Ordering::SeqCst);
     }
+}
+
+fn apk_v2_index(records: &[u8]) -> Vec<u8> {
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gzip);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(records.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "APKINDEX", records).unwrap();
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+fn apk_v3_index(name: &str, version: &str, origin: &str) -> Vec<u8> {
+    fn value(data: &mut Vec<u8>, tag: u32, values: &[u32]) -> u32 {
+        let offset = data.len() as u32;
+        data.extend_from_slice(&((values.len() + 1) as u32).to_le_bytes());
+        for value in values {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        tag | offset
+    }
+    let mut data = vec![0; 8];
+    let mut strings = [0; 4];
+    for (field, text) in strings.iter_mut().zip([name, version, origin, "noarch"]) {
+        *field = 0x8000_0000 | data.len() as u32;
+        data.push(text.len() as u8);
+        data.extend_from_slice(text.as_bytes());
+    }
+    data.resize(data.len().next_multiple_of(4), 0);
+    let record = value(
+        &mut data,
+        0xe000_0000,
+        &[strings[0], strings[1], 0, 0, strings[3], 0, strings[2]],
+    );
+    // apk-tools 3.0 writes package arrays with the object tag.
+    let array = value(&mut data, 0xe000_0000, &[record]);
+    let root = value(&mut data, 0xe000_0000, &[0, array]);
+    data[4..8].copy_from_slice(&root.to_le_bytes());
+    let mut adb = b"ADB.indx".to_vec();
+    adb.extend_from_slice(&((data.len() + 4) as u32).to_le_bytes());
+    adb.extend_from_slice(&data);
+    adb.resize(adb.len().next_multiple_of(8), 0);
+    let mut compressed = b"ADBc\x02\x01".to_vec();
+    compressed.extend(zstd::stream::encode_all(adb.as_slice(), 1).unwrap());
+    compressed
+}
+
+#[tokio::test]
+async fn alpine_osv_blocks_malware_before_downloading_with_both_index_formats() {
+    let h = Harness::new(false).await;
+    let v2 = "/alpine/v3.22/main/x86_64";
+    let v3 = "/alpine/v3.23/main/x86_64";
+    let v2_index = format!("{v2}/APKINDEX.tar.gz");
+    let v3_index = format!("{v3}/Packages.adb");
+    let v2_bytes =
+        apk_v2_index(b"P:libdemo-2\nV:1.0-r7\no:demo\n\nP:libdemo-2\nV:1.1-r0\no:unrelated\n\n");
+    h.body(&v2_index, v2_bytes.clone());
+    h.body(&v3_index, apk_v3_index("libsample", "3.2-r1", "sample"));
+    assert_eq!(h.get(&v2_index).await.bytes().await.unwrap(), v2_bytes);
+    assert!(h.upstream.osv_queries.lock().unwrap().is_empty());
+
+    let packages = [
+        (format!("{v2}/libdemo-2-1.0-r7.apk"), "legacy package bytes"),
+        (format!("{v3}/libsample-3.2-r1.apk"), "v3 package bytes"),
+    ];
+    let queries = [
+        json!({"package":{"ecosystem":"Alpine:v3.22","name":"demo"},"version":"1.0-r7"}),
+        json!({"package":{"ecosystem":"Alpine:v3.23","name":"sample"},"version":"3.2-r1"}),
+    ];
+    for (path, body) in &packages {
+        h.body(path, *body);
+    }
+    h.upstream.osv_malware.store(true, Ordering::SeqCst);
+    assert_eq!(
+        h.request(Method::HEAD, &packages[0].0)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(h.upstream.osv_queries.lock().unwrap().is_empty());
+    // The v3 package request has to fetch its index before it can check OSV.
+    for (path, _) in &packages {
+        let response = h.get(path).await;
+        assert_eq!(response.status(), 403, "{path}");
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"],
+            "Package blocked by OSV malware advisory MAL-test"
+        );
+    }
+    assert_eq!(*h.upstream.osv_queries.lock().unwrap(), queries);
+    assert_eq!(h.upstream.package_gets.load(Ordering::SeqCst), 0);
+    let published: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM artifacts a JOIN distro_resources r ON r.artifact_id=a.id
+         WHERE a.registry='alpine' AND a.is_sidecar=0 AND
+               (a.downloaded_at IS NOT NULL OR r.generation IS NOT NULL)",
+    )
+    .fetch_one(&h.app.db)
+    .await
+    .unwrap();
+    assert_eq!(published, 0);
+
+    // Ordinary CVEs and withdrawn malware advisories let both artifacts through.
+    h.upstream.osv_malware.store(false, Ordering::SeqCst);
+    for (path, body) in &packages {
+        for _ in 0..2 {
+            let response = h.get(path).await;
+            assert_eq!(response.status(), 200, "{path}");
+            assert_eq!(response.text().await.unwrap(), *body);
+        }
+    }
+    assert_eq!(
+        *h.upstream.osv_queries.lock().unwrap(),
+        [queries.as_slice(), queries.as_slice()].concat()
+    );
+    assert_eq!(h.upstream.package_gets.load(Ordering::SeqCst), 2);
+
+    // Keep serving newly requested packages when OSV is unavailable.
+    h.upstream.osv_unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        h.get("/alpine/v3.23/main/noarch/libsample-3.2-r1.apk")
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(h.upstream.osv_queries.lock().unwrap()[4], queries[1]);
+    assert!(!h.upstream.seen_auth.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn apt_osv_checks_exact_source_versions_for_all_mirrors() {
+    use std::io::Write;
+    let h = Harness::new(false).await;
+    let cases = [
+        ("debian", "bookworm", "Debian:12", "main", "amd64"),
+        (
+            "debian-security",
+            "bookworm-security",
+            "Debian:12",
+            "updates/main",
+            "amd64",
+        ),
+        ("ubuntu", "noble", "Ubuntu:24.04:LTS", "main", "amd64"),
+        (
+            "ubuntu-security",
+            "noble-security",
+            "Ubuntu:24.04:LTS",
+            "main",
+            "amd64",
+        ),
+        (
+            "ubuntu-ports",
+            "noble-updates",
+            "Ubuntu:24.04:LTS",
+            "main",
+            "arm64",
+        ),
+    ];
+    let mut paths = Vec::new();
+    let mut queries = Vec::new();
+    for (registry, suite, ecosystem, component, arch) in cases {
+        let pool = format!("pool/{component}/d/demo/libdemo_2.0+b1_{arch}.deb");
+        let path = format!("/{registry}/{pool}");
+        let record = format!(
+            "Package: libdemo\nSource: demo (1:2.0-1)\nVersion: 1:2.0-1+b1\nFilename: {pool}\n\n"
+        );
+        let index_root = format!("/{registry}/dists/{suite}/main/binary-{arch}");
+        let (index, bytes) = match registry {
+            "debian" => (format!("{index_root}/Packages"), record.into_bytes()),
+            "ubuntu-security" => {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(record.as_bytes()).unwrap();
+                (
+                    format!("{index_root}/Packages.gz"),
+                    encoder.finish().unwrap(),
+                )
+            }
+            "ubuntu-ports" => (
+                format!("{index_root}/Packages.zst"),
+                zstd::stream::encode_all(record.as_bytes(), 1).unwrap(),
+            ),
+            _ => {
+                let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
+                encoder.write_all(record.as_bytes()).unwrap();
+                let bytes = encoder.finish().unwrap();
+                let digest = format!("{:x}", Sha256::digest(&bytes));
+                (format!("{index_root}/by-hash/SHA256/{digest}"), bytes)
+            }
+        };
+        h.body(&index, bytes.clone());
+        assert_eq!(h.get(&index).await.bytes().await.unwrap(), bytes);
+        if registry == "debian" {
+            // The same pool file appears in two suites. Bind the stable alias by hash.
+            let alias = "/debian/dists/stable/main/binary-amd64/Packages";
+            let release = format!(
+                "Codename: trixie\nVersion: 13.0\nSHA256:\n {:x} {} main/binary-amd64/Packages\n",
+                Sha256::digest(&bytes),
+                bytes.len()
+            );
+            h.body(alias, bytes);
+            h.body("/debian/dists/stable/InRelease", release);
+            assert_eq!(h.get("/debian/dists/stable/InRelease").await.status(), 200);
+            assert_eq!(h.get(alias).await.status(), 200);
+        }
+        h.body(&path, "fixture deb");
+        paths.push(path);
+        queries.push(json!({"package":{"ecosystem":ecosystem,"name":"demo"},"version":"1:2.0-1"}));
+        if registry == "debian" {
+            queries.push(
+                json!({"package":{"ecosystem":"Debian:13","name":"demo"},"version":"1:2.0-1"}),
+            );
+        }
+    }
+    assert!(h.upstream.osv_queries.lock().unwrap().is_empty());
+    h.upstream.osv_malware.store(true, Ordering::SeqCst);
+    for path in &paths {
+        let response = h.get(path).await;
+        assert_eq!(response.status(), 403, "{path}");
+        assert!(response.text().await.unwrap().contains("MAL-test"));
+    }
+    assert_eq!(h.upstream.package_gets.load(Ordering::SeqCst), 0);
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM artifacts WHERE is_sidecar=0 AND downloaded_at IS NOT NULL",
+    )
+    .fetch_one(&h.app.db)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0);
+    h.upstream.osv_queries.lock().unwrap().clear();
+    h.upstream.osv_malware.store(false, Ordering::SeqCst);
+    for path in &paths {
+        assert_eq!(h.get(path).await.text().await.unwrap(), "fixture deb");
+        assert_eq!(h.get(path).await.status(), 200);
+    }
+    let mut seen: Vec<_> = h
+        .upstream
+        .osv_queries
+        .lock()
+        .unwrap()
+        .iter()
+        .map(Value::to_string)
+        .collect();
+    let mut expected: Vec<_> = queries.iter().map(Value::to_string).collect();
+    seen.sort();
+    expected.sort();
+    assert_eq!(seen, expected);
+    assert_eq!(h.upstream.package_gets.load(Ordering::SeqCst), paths.len());
+
+    h.upstream.osv_malware.store(true, Ordering::SeqCst);
+    speculum::osv::scan_cached(&h.app).await.unwrap();
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM artifacts WHERE is_sidecar=0 AND downloaded_at IS NOT NULL",
+    )
+    .fetch_one(&h.app.db)
+    .await
+    .unwrap();
+    assert_eq!(stored, 0);
+    h.upstream.osv_unavailable.store(true, Ordering::SeqCst);
+    for path in &paths {
+        assert_eq!(h.get(path).await.status(), 403, "{path}");
+    }
+    assert_eq!(h.upstream.package_gets.load(Ordering::SeqCst), paths.len());
 }
 
 #[tokio::test]

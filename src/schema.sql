@@ -16,3 +16,6 @@ CREATE INDEX IF NOT EXISTS metadata_registry ON metadata(registry);
 CREATE TABLE IF NOT EXISTS metadata_sources (key TEXT PRIMARY KEY REFERENCES metadata(key) ON DELETE CASCADE, url TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS artifact_integrity (artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE, npm_integrity TEXT, body_sha256 TEXT);
 CREATE TABLE IF NOT EXISTS distro_resources (artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE, relative_path TEXT NOT NULL, immutable INTEGER NOT NULL, generation TEXT, etag TEXT, last_modified TEXT, validated_at INTEGER, body_hash TEXT);
+CREATE TABLE IF NOT EXISTS osv_versions (id INTEGER PRIMARY KEY, ecosystem TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL, checked_at INTEGER, malware TEXT, findings TEXT NOT NULL DEFAULT '[]', UNIQUE(ecosystem,name,version));
+CREATE TABLE IF NOT EXISTS osv_artifacts (artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE, version_id INTEGER NOT NULL REFERENCES osv_versions(id) ON DELETE CASCADE, PRIMARY KEY(artifact_id,version_id));
+CREATE INDEX IF NOT EXISTS osv_artifacts_version ON osv_artifacts(version_id);

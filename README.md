@@ -405,10 +405,42 @@ On artifact cache misses for npm, PyPI, Cargo, and Go, Speculum sends the packag
 name, ecosystem, and exact version to [OSV](https://osv.dev/). Active `MAL-*`
 advisories block the download with HTTP 403. Other matching advisories are logged
 and the download proceeds through the existing checksum checks. A failed OSV
-lookup returns HTTP 503 and can be retried. Cache hits and HEAD probes do not
-perform a lookup. OSV requests use the registry's configured proxy, if any.
+lookup returns HTTP 503 and can be retried. Cache hits and HEAD probes enforce
+recorded malware blocks without querying OSV.
 To use an alternate OSV query endpoint, set
 `SPECULUM_OSV_QUERY_URL` (defaults to `https://api.osv.dev/v1/query`).
+
+On Alpine `.apk` cache misses, Speculum uses `APKINDEX.tar.gz` or
+`Packages.adb` to match the requested filename and look up its source package,
+exact version (including the `-r` revision), and Alpine release branch. It
+reuses cached indexes and can fetch an index when the client already has its
+own copy. Active `MAL-*` advisories return HTTP 403 before Speculum fetches the
+package. Other advisories are logged and the download proceeds. An unavailable
+package identity or OSV lookup leaves the download available.
+Index responses retain their original bytes for client signature verification.
+
+For Debian and Ubuntu `.deb` and `.udeb` cache misses, Speculum uses cached APT
+`Packages` indexes to match the pool path to the exact source package and
+version. It checks each matching release, including security and ports
+repositories. Plain, gzip, XZ, and Zstandard indexes are supported, including
+indexes fetched by hash. Active `MAL-*` advisories return HTTP 403 before
+the upstream package download. Other advisories are logged. If the matching
+index is unavailable or OSV fails, the download can proceed. Clients
+still verify the original APT signatures and package checksums.
+
+Speculum also checks cached versions at startup and periodically. Configure the
+interval under **Settings → Package security**. The default is 86400 seconds
+(24 hours), and 0 disables periodic scans. An active malware finding is saved
+before the affected files are evicted. Previously blocked versions are checked
+again even after eviction, so a successful OSV response can lift a withdrawn
+block. Lookup failures preserve previous findings. Distro files with no usable
+package identity remain pending until matching repository metadata is available.
+
+An optional dedicated HTTP(S) or SOCKS5 proxy applies to every OSV query. Without
+it, each query uses its registry’s connection settings. The Packages dashboard
+shows counts by severity for cached versions, deduplicating records with the same
+CVE alias. Package details show advisory IDs, affected versions, and malware
+blocks.
 
 - Metadata requests never prefetch package archives. Clients resolve normal
   dependencies, and each requested artifact is cached independently, including

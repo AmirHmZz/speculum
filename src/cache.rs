@@ -923,6 +923,7 @@ pub(crate) async fn serve_attempt(
     }
     tracing::debug!(registry=kind, resource_kind="artifact", artifact_id=id, filename=%item.filename, version=%item.version, cache=if valid { "hit" } else { "miss" }, "Cache outcome");
     if method == Method::HEAD && !valid {
+        crate::osv::ensure_allowed(&app, &item.id).await?;
         drop(lease);
         let fetch = FetchLog::new(kind, "artifact", Method::HEAD, &item.url);
         let response = upstream(
@@ -1066,6 +1067,7 @@ pub(crate) async fn cached_response(
     lease: OwnedRwLockReadGuard<()>,
     descriptor: FileDescriptor,
 ) -> Result<Response> {
+    crate::osv::ensure_allowed(&app, &item.id).await?;
     let FileDescriptor {
         path,
         etag,
@@ -1165,14 +1167,28 @@ pub async fn evict(app: &App, id: &str, expired_only: bool) -> Result<bool> {
     if expired_only && item.valid(&app.snapshot().await, app.now()) {
         return Ok(false);
     }
+    evict_body(app, &item).await?;
+    Ok(true)
+}
+
+pub(crate) async fn evict_if_blocked(app: &App, id: &str) -> Result<()> {
+    let _lock = app.artifact_lock(id).write_owned().await;
+    let item = artifact(app, id).await?;
+    if item.downloaded_at.is_some() && crate::osv::block(app, id).await?.is_some() {
+        evict_body(app, &item).await?;
+    }
+    Ok(())
+}
+
+async fn evict_body(app: &App, item: &Artifact) -> Result<()> {
     if crate::config::is_distro(&item.registry) {
-        if let Some(path) = crate::registries::distro::evicted_path(app, id).await? {
+        if let Some(path) = crate::registries::distro::evicted_path(app, &item.id).await? {
             remove_body(path).await?;
         }
     } else {
-        evict_language_body(app, &item).await?;
+        evict_language_body(app, item).await?;
     }
-    Ok(true)
+    Ok(())
 }
 
 pub(crate) const CLEAR_ARTIFACT_BODY: &str =

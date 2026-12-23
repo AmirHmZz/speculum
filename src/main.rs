@@ -57,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen_address()?).await?;
     tracing::info!(address=%listener.local_addr()?,"Speculum listening");
     let cleanup = tokio::spawn(cleanup_loop(app.clone()));
+    let osv = tokio::spawn(speculum::osv::run_periodic_scans(app.clone()));
     axum::serve(
         listener,
         speculum::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>(),
@@ -64,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown())
     .await?;
     cleanup.abort();
+    osv.abort();
     let _ = cleanup.await;
     app.deliveries.close();
     app.deliveries.wait().await;

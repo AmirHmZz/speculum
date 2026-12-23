@@ -1,3 +1,4 @@
+use super::{apk, apt};
 use crate::{
     App,
     app::Runtime,
@@ -19,6 +20,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -194,13 +196,13 @@ pub async fn resource(
     let runtime = app.snapshot().await;
     let (kind, path, url) = location(&uri, &runtime)?;
     let (immutable, sidecar, checksums) = if kind == "alpine" {
-        let (immutable, sidecar) = super::apk::classify(&path);
+        let (immutable, sidecar) = apk::classify(&path);
         (immutable, sidecar, BTreeMap::new())
     } else {
         super::apt::classify(&path)?
     };
     let user_id = identity.map(|id| id.0.0);
-    let item = cache::register(
+    let item = register_resource(
         &app,
         &runtime,
         ArtifactInput {
@@ -212,15 +214,8 @@ pub async fn resource(
             checksums,
             sidecar,
         },
+        immutable,
     )
-    .await?;
-    sqlx::query(
-        "INSERT OR IGNORE INTO distro_resources(artifact_id,relative_path,immutable) VALUES(?,?,?)",
-    )
-    .bind(&item.id)
-    .bind(&path)
-    .bind(immutable)
-    .execute(&app.db)
     .await?;
     let lock = app.artifact_lock(&item.id);
     let lease = lock.clone().read_owned().await;
@@ -263,6 +258,7 @@ pub async fn resource(
         let can_fallback = complete && (!cached.immutable || item.valid(&latest, app.now()));
         if !complete || !cached.fresh(&app, &latest, &item, forced(&headers)) {
             if method == Method::HEAD {
+                crate::osv::ensure_allowed(&app, &item.id).await?;
                 let response = head(&latest, &item).await;
                 match response {
                     Ok(response) => return Ok(response),
@@ -278,16 +274,23 @@ pub async fn resource(
                 }
             } else {
                 let mut fetch = FetchState::default();
-                let log = cache::FetchLog::new(
-                    &kind,
-                    if sidecar { "metadata" } else { "artifact" },
-                    Method::GET,
-                    &item.url,
-                );
-                let result = fetch
-                    .download(&app, &latest, &item, &cached, user_id.as_deref())
-                    .await;
-                log.finish(&result, fetch.status, fetch.bytes);
+                let result = async {
+                    if !sidecar {
+                        crate::osv::check(&app, &latest, &item).await?;
+                    }
+                    let log = cache::FetchLog::new(
+                        &kind,
+                        if sidecar { "metadata" } else { "artifact" },
+                        Method::GET,
+                        &item.url,
+                    );
+                    let result = fetch
+                        .download(&app, &latest, &item, &cached, user_id.as_deref())
+                        .await;
+                    log.finish(&result, fetch.status, fetch.bytes);
+                    result
+                }
+                .await;
                 if let Err(error) = result {
                     stats::record(
                         &app,
@@ -350,6 +353,204 @@ pub async fn resource(
         .headers_mut()
         .insert("cache-control", "private, no-cache".parse().unwrap());
     Ok(response)
+}
+
+async fn register_resource(
+    app: &App,
+    runtime: &Runtime,
+    input: ArtifactInput<'_>,
+    immutable: bool,
+) -> Result<Artifact> {
+    let path = input.package;
+    let item = cache::register(app, runtime, input).await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO distro_resources(artifact_id,relative_path,immutable) VALUES(?,?,?)",
+    )
+    .bind(&item.id)
+    .bind(path)
+    .bind(immutable)
+    .execute(&app.db)
+    .await?;
+    Ok(item)
+}
+
+pub(crate) async fn osv_identities(
+    app: &App,
+    runtime: &Runtime,
+    item: &Artifact,
+    path: &str,
+    fetch_indexes: bool,
+) -> Vec<crate::osv::Identity> {
+    if item.registry != "alpine" {
+        return if apt::is_package(path) {
+            apt::osv_identities(app, item, path).await
+        } else {
+            Vec::new()
+        };
+    }
+    if !path.ends_with(".apk") {
+        return Vec::new();
+    }
+    let Ok(url) = reqwest::Url::parse(&item.url) else {
+        return Vec::new();
+    };
+    let Some(release) = apk::release(&url) else {
+        tracing::debug!(path, "Alpine release unavailable for OSV check");
+        return Vec::new();
+    };
+    let Some((directory, filename)) = path.rsplit_once('/') else {
+        return Vec::new();
+    };
+    let lookup = async {
+        if let Some(repository) = directory.strip_suffix("/noarch")
+            && let Some(indexed) = alpine_noarch_package(app, item, repository, filename).await
+        {
+            return Some(indexed);
+        }
+        for refresh in [false, true]
+            .into_iter()
+            .filter(|refresh| !refresh || fetch_indexes)
+        {
+            for index in apk::INDEX_NAMES {
+                match alpine_index_package(app, runtime, &url, directory, filename, index, refresh)
+                    .await
+                {
+                    Ok(Some(package)) => return Some((index, package)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(path, index, error=%error.1, "Alpine index lookup failed")
+                    }
+                }
+            }
+        }
+        None
+    };
+    match tokio::time::timeout(Duration::from_secs(10), lookup).await {
+        Ok(Some((index, package))) => {
+            tracing::debug!(path, index, package=%package.origin, version=%package.version, "Resolved Alpine package for OSV check");
+            return vec![crate::osv::Identity {
+                ecosystem: format!("Alpine:{release}"),
+                name: package.origin,
+                version: package.version,
+            }];
+        }
+        Ok(None) => tracing::warn!(
+            path,
+            release,
+            "Alpine package missing from repository indexes for OSV check"
+        ),
+        Err(_) => tracing::warn!(path, release, "Alpine index lookup timed out for OSV check"),
+    }
+    Vec::new()
+}
+
+// APK can fetch a noarch package using an index it loaded for its own architecture.
+async fn alpine_noarch_package(
+    app: &App,
+    item: &Artifact,
+    repository: &str,
+    filename: &str,
+) -> Option<(&'static str, apk::Package)> {
+    let prefix = format!("{repository}/");
+    let indexes = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT a.id, a.filename, r.relative_path FROM artifacts a
+         JOIN distro_resources r ON r.artifact_id=a.id
+         WHERE a.registry='alpine' AND a.upstream_identity=? AND r.generation IS NOT NULL
+           AND a.filename IN ('APKINDEX.tar.gz','Packages.adb')
+           AND substr(r.relative_path, 1, length(?))=?
+         ORDER BY r.validated_at DESC",
+    )
+    .bind(&item.upstream_identity)
+    .bind(&prefix)
+    .bind(&prefix)
+    .fetch_all(&app.db)
+    .await
+    .ok()?;
+    for (id, index, path) in indexes {
+        let Some((arch, _)) = path
+            .strip_prefix(&prefix)
+            .and_then(|path| path.split_once('/'))
+        else {
+            continue;
+        };
+        if arch == "noarch" || path != format!("{prefix}{arch}/{index}") {
+            continue;
+        }
+        let index = apk::INDEX_NAMES.into_iter().find(|name| *name == index)?;
+        let _lease = app.artifact_lock(&id).read_owned().await;
+        if let Ok(resource) = Resource::load(app, &id).await
+            && let Some(path) = resource.path(app)
+            && let Ok(Some(package)) = app
+                .alpine_indexes
+                .lookup(path, filename, move |path| apk::index::read(path, index))
+                .await
+            && package.noarch
+        {
+            return Some((index, package));
+        }
+    }
+    None
+}
+
+async fn alpine_index_package(
+    app: &App,
+    runtime: &Runtime,
+    package_url: &reqwest::Url,
+    directory: &str,
+    filename: &str,
+    index: &'static str,
+    refresh: bool,
+) -> Result<Option<apk::Package>> {
+    let mut url = package_url.clone();
+    url.path_segments_mut()
+        .map_err(|_| Error::upstream("Invalid Alpine index URL"))?
+        .pop()
+        .push(index);
+    let item = register_resource(
+        app,
+        runtime,
+        ArtifactInput {
+            registry: "alpine",
+            package: &format!("{directory}/{index}"),
+            version: "",
+            filename: index,
+            url: url.as_str(),
+            checksums: BTreeMap::new(),
+            sidecar: true,
+        },
+        false,
+    )
+    .await?;
+    let lock = app.artifact_lock(&item.id);
+    let lease = lock.clone().read_owned().await;
+    let mut state = Resource::load(app, &item.id).await?;
+    let _lease = if refresh {
+        if state.complete(app, &item).await? && state.fresh(app, runtime, &item, false) {
+            return Ok(None);
+        }
+        drop(lease);
+        let write = lock.write_owned().await;
+        let item = cache::artifact(app, &item.id).await?;
+        state = Resource::load(app, &item.id).await?;
+        if !state.complete(app, &item).await? || !state.fresh(app, runtime, &item, false) {
+            let mut fetch = FetchState::default();
+            let log = cache::FetchLog::new("alpine", "metadata", Method::GET, &item.url);
+            let result = fetch.download(app, runtime, &item, &state, None).await;
+            log.finish(&result, fetch.status, fetch.bytes);
+            result?;
+            state = Resource::load(app, &item.id).await?;
+        }
+        tokio::sync::OwnedRwLockWriteGuard::downgrade(write)
+    } else {
+        lease
+    };
+    let Some(path) = state.path(app) else {
+        return Ok(None);
+    };
+    app.alpine_indexes
+        .lookup(path, filename, move |path| apk::index::read(path, index))
+        .await
+        .map_err(|error| Error::upstream(error.to_string()))
 }
 
 async fn head(runtime: &Runtime, item: &Artifact) -> Result<Response> {

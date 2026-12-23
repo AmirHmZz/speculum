@@ -8,6 +8,7 @@ import {
   type RegistryConfig,
   type Settings,
   type DashboardSession,
+  type ProxyConfig,
 } from '../api'
 import { Button } from '../components/ui/button'
 import { NumberField } from '../components/number-field'
@@ -16,6 +17,30 @@ import { Input } from '../components/ui/input'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card'
 import { PasswordForm } from '../auth-ui'
 import { ErrorMessage, Field, Loading, Toggle, useData } from '../common'
+
+const defaultProxy = { url: 'socks5h://127.0.0.1:1080', username: null, password: null }
+
+function ProxyFields({ proxy, onChange }: { proxy: ProxyConfig; onChange: (proxy: ProxyConfig) => void }) {
+  return (
+    <div className="proxy-form">
+      <Field label="Proxy URL" hint="socks5h resolves DNS at the proxy. socks5 uses local DNS.">
+        <Input required value={proxy.url}
+          onChange={(e) => onChange({ ...proxy, url: e.target.value })}
+          placeholder="socks5h://proxy.example.com:1080" />
+      </Field>
+      <div className="two-columns">
+        <Field label="Proxy username (optional)">
+          <Input value={proxy.username || ''} autoComplete="off"
+            onChange={(e) => onChange({ ...proxy, username: e.target.value || null })} />
+        </Field>
+        <Field label="Proxy password (optional)" hint="A masked value preserves the current secret.">
+          <Input type="password" autoComplete="new-password" value={proxy.password || ''}
+            onChange={(e) => onChange({ ...proxy, password: e.target.value || null })} />
+        </Field>
+      </div>
+    </div>
+  )
+}
 export function SettingsPage({
   onCredentialsChanged,
 }: {
@@ -196,49 +221,39 @@ export function SettingsPage({
                 registry(
                   'proxy',
                   value
-                    ? { url: 'socks5h://127.0.0.1:1080', username: null, password: null }
+                    ? defaultProxy
                     : null,
                 )
               }
             />
             {config.proxy && (
-              <div className="proxy-form">
-                <Field
-                  label="Proxy URL"
-                  hint="socks5h resolves upstream DNS at the proxy. socks5 uses local DNS."
-                >
-                  <Input
-                    required
-                    value={config.proxy.url}
-                    onChange={(e) => registry('proxy', { ...config.proxy!, url: e.target.value })}
-                    placeholder="socks5h://proxy.example.com:1080"
-                  />
-                </Field>
-                <div className="two-columns">
-                  <Field label="Proxy username (optional)">
-                    <Input
-                      value={config.proxy.username || ''}
-                      autoComplete="off"
-                      onChange={(e) =>
-                        registry('proxy', { ...config.proxy!, username: e.target.value || null })
-                      }
-                    />
-                  </Field>
-                  <Field
-                    label="Proxy password (optional)"
-                    hint="A masked value preserves the current secret."
-                  >
-                    <Input
-                      type="password"
-                      autoComplete="new-password"
-                      value={config.proxy.password || ''}
-                      onChange={(e) =>
-                        registry('proxy', { ...config.proxy!, password: e.target.value || null })
-                      }
-                    />
-                  </Field>
-                </div>
-              </div>
+              <ProxyFields proxy={config.proxy} onChange={(value) => registry('proxy', value)} />
+            )}
+          </CardContent>
+        </Card>
+        <Card className="settings-card">
+          <CardHeader>
+            <CardTitle>Package security</CardTitle>
+            <CardDescription>Configure OSV checks for cached versions and downloads.</CardDescription>
+          </CardHeader>
+          <CardContent className="form">
+            <NumberField
+              label="OSV scan interval (seconds)"
+              hint="The default is 86400 seconds (24 hours). Set 0 to disable periodic scans."
+              required
+              min={0}
+              max={4294967295}
+              value={settings.osv_scan_interval_seconds}
+              onValueChange={(value) => update('osv_scan_interval_seconds', value ?? 0)}
+            />
+            <Toggle
+              label="Use a dedicated OSV proxy"
+              hint="Applies to all OSV queries. When off, each query uses its registry’s connection settings."
+              checked={!!settings.osv_proxy}
+              onChange={(enabled) => update('osv_proxy', enabled ? defaultProxy : null)}
+            />
+            {settings.osv_proxy && (
+              <ProxyFields proxy={settings.osv_proxy} onChange={(value) => update('osv_proxy', value)} />
             )}
           </CardContent>
         </Card>

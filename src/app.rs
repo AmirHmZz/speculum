@@ -1,5 +1,5 @@
 use crate::{
-    config::{Settings, clients},
+    config::{Settings, clients, osv_client},
     db::{self, SecretKey},
     error::{Error, Result},
 };
@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Notify, RwLock, watch};
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> i64;
@@ -31,6 +31,7 @@ pub struct Runtime {
     pub clients: BTreeMap<String, reqwest::Client>,
     pub downloads: Arc<DownloadLimiter>,
     pub osv_query_url: reqwest::Url,
+    pub(crate) osv_client: Option<reqwest::Client>,
 }
 pub struct DownloadLimiter {
     active: Mutex<usize>,
@@ -73,12 +74,17 @@ impl Drop for DownloadPermit {
     }
 }
 pub struct App {
+    pub(crate) alpine_indexes:
+        crate::registries::index_cache::IndexCache<crate::registries::apk::Package>,
+    pub(crate) apt_indexes:
+        crate::registries::index_cache::IndexCache<crate::registries::apt::Package>,
     pub db: SqlitePool,
     pub dir: PathBuf,
     pub runtime: RwLock<Runtime>,
     pub maintenance: RwLock<()>,
     pub config_guard: tokio::sync::Mutex<()>,
     pub config_changed: Notify,
+    pub(crate) osv_interval: watch::Sender<u64>,
     pub deliveries: tokio_util::task::TaskTracker,
     pub clock: Arc<dyn Clock>,
     pub secret: SecretKey,
@@ -129,6 +135,7 @@ impl App {
         crate::cache::startup(&db, dir).await?;
         crate::registries::distro::startup(&db, dir).await?;
         let clients = clients(&settings).map_err(|e| anyhow::anyhow!(e.1))?;
+        let osv_client = osv_client(&settings).map_err(|e| anyhow::anyhow!(e.1))?;
         if sqlx::query("SELECT id FROM admin")
             .fetch_optional(&db)
             .await?
@@ -152,7 +159,10 @@ impl App {
             .bind(encrypted)
             .execute(&db)
             .await?;
+        let (osv_interval, _) = watch::channel(settings.osv_scan_interval_seconds);
         Ok(Arc::new(Self {
+            alpine_indexes: Default::default(),
+            apt_indexes: Default::default(),
             db,
             dir: dir.to_owned(),
             runtime: RwLock::new(Runtime {
@@ -160,10 +170,12 @@ impl App {
                 settings,
                 clients,
                 osv_query_url,
+                osv_client,
             }),
             maintenance: RwLock::new(()),
             config_guard: tokio::sync::Mutex::new(()),
             config_changed: Notify::new(),
+            osv_interval,
             deliveries: tokio_util::task::TaskTracker::new(),
             clock,
             secret,
@@ -205,7 +217,19 @@ impl App {
                     .and_then(|p| p.password.clone());
             }
         }
+        if let Some(proxy) = &mut settings.osv_proxy
+            && proxy.password.as_deref() == Some("********")
+        {
+            proxy.password = previous
+                .settings
+                .osv_proxy
+                .as_ref()
+                .and_then(|proxy| proxy.password.clone());
+        }
+        let interval_changed =
+            previous.settings.osv_scan_interval_seconds != settings.osv_scan_interval_seconds;
         let clients = clients(&settings)?;
+        let osv_client = osv_client(&settings)?;
         let encrypted = self
             .secret
             .encrypt(&serde_json::to_vec(&settings).map_err(|_| Error::bad("Invalid settings"))?)?;
@@ -222,8 +246,13 @@ impl App {
             clients,
             downloads,
             osv_query_url: previous.osv_query_url,
+            osv_client,
         };
         self.config_changed.notify_one();
+        if interval_changed {
+            self.osv_interval
+                .send_replace(runtime.settings.osv_scan_interval_seconds);
+        }
         Ok(())
     }
     pub async fn package(&self, registry: &str, name: &str) -> Result<String> {

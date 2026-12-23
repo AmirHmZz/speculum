@@ -1,6 +1,9 @@
 use crate::error::{Error, Result};
 use std::collections::BTreeMap;
 
+mod osv;
+pub(crate) use osv::{Package, is_package, osv_identities};
+
 /// Paths remain relative to the archive root, including signed and compressed indexes.
 pub fn classify(path: &str) -> Result<(bool, bool, BTreeMap<String, String>)> {
     if !path.starts_with("dists/") && !path.starts_with("pool/") {

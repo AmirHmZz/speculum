@@ -276,8 +276,15 @@ pub async fn packages(
         .bind(i64::from(page - 1) * i64::from(limit))
         .fetch_all(&app.db)
         .await?;
+    let items = futures_util::future::try_join_all(rows.iter().map(|row| async {
+        let mut package = package_json(row);
+        let id: String = row.get("id");
+        package["security"] = json!(crate::osv::package_security(&app, &id, false).await?);
+        Ok::<_, Error>(package)
+    }))
+    .await?;
     Ok(Json(
-        json!({"items":rows.iter().map(package_json).collect::<Vec<_>>(),"total":count,"page":page,"page_size":limit}),
+        json!({"items":items,"total":count,"page":page,"page_size":limit}),
     ))
 }
 pub async fn package(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Value>> {
@@ -289,9 +296,14 @@ pub async fn package(State(app): State<Arc<App>>, Path(id): Path<String>) -> Res
     let runtime = app.snapshot().await;
     let kind: String = row.get("registry");
     let ttl = runtime.settings.registries[&kind].cache_lifetime_seconds;
-    let artifacts = sqlx::query("SELECT id,version,filename,size,downloaded_at,is_sidecar,upstream_identity FROM artifacts WHERE package_id=? AND downloaded_at IS NOT NULL ORDER BY version,filename").bind(id).fetch_all(&app.db).await?.iter().map(|r| { let at:Option<i64> = r.get("downloaded_at"); json!({"id":r.get::<String,_>("id"),"version":r.get::<String,_>("version"),"filename":r.get::<String,_>("filename"),"size":r.get::<i64,_>("size"),"downloaded_at":at,"expires_at":at.and_then(|at| ttl.map(|ttl| at.saturating_add(ttl as i64))),"is_sidecar":r.get::<bool,_>("is_sidecar"),"upstream":r.get::<String,_>("upstream_identity")}) }).collect::<Vec<_>>();
+    let artifacts = sqlx::query("SELECT id,version,filename,size,downloaded_at,is_sidecar,upstream_identity FROM artifacts WHERE package_id=? AND downloaded_at IS NOT NULL ORDER BY version,filename").bind(&id).fetch_all(&app.db).await?.iter().map(|r| { let at:Option<i64> = r.get("downloaded_at"); json!({"id":r.get::<String,_>("id"),"version":r.get::<String,_>("version"),"filename":r.get::<String,_>("filename"),"size":r.get::<i64,_>("size"),"downloaded_at":at,"expires_at":at.and_then(|at| ttl.map(|ttl| at.saturating_add(ttl as i64))),"is_sidecar":r.get::<bool,_>("is_sidecar"),"upstream":r.get::<String,_>("upstream_identity")}) }).collect::<Vec<_>>();
+    let security = json!(crate::osv::package_security(&app, &id, true).await?);
+    let mut package = package_json(&row);
+    package["security"] = json!({
+        "counts":security["counts"], "checked_at":security["checked_at"], "blocked":security["blocked"]
+    });
     Ok(Json(
-        json!({"package":package_json(&row),"artifacts":artifacts}),
+        json!({"package":package,"artifacts":artifacts,"security":security}),
     ))
 }
 pub async fn delete_artifact(

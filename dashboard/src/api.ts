@@ -35,6 +35,8 @@ export interface Settings {
   download_timeout_seconds: number
   download_concurrency: number
   cleanup_interval_seconds: number
+  osv_scan_interval_seconds: number
+  osv_proxy: ProxyConfig | null
   admin_session_lifetime_seconds: number
   user_session_lifetime_seconds: number
 }
@@ -56,6 +58,20 @@ export interface Package extends Totals {
   id: string
   name: string
   registry: Registry
+  security?: PackageSecurity
+}
+export interface PackageSecurity {
+  counts: [number, number, number, number, number]
+  checked_at: number | null
+  blocked: boolean
+  versions?: {
+    ecosystem: string
+    name: string
+    version: string
+    checked_at: number | null
+    malware: string | null
+    findings: { id: string; advisory: string; severity: number }[]
+  }[]
 }
 export interface Artifact {
   id: string

@@ -1519,6 +1519,8 @@ async fn settings_encryption_restart_single_instance_and_validation() {
         username: Some("proxy-user".into()),
         password: Some("secret-proxy-password".into()),
     });
+    settings.osv_proxy = settings.registries["pypi"].proxy.clone();
+    settings.osv_scan_interval_seconds = 1800;
     settings
         .registries
         .get_mut("npm")
@@ -1556,6 +1558,27 @@ async fn settings_encryption_restart_single_instance_and_validation() {
     app.db.close().await;
     drop(app);
     let reopened = App::open(dir.path()).await.unwrap();
+    assert_eq!(
+        reopened.snapshot().await.settings.osv_scan_interval_seconds,
+        1800
+    );
+    let redacted = reopened.snapshot().await.settings.redacted();
+    assert_eq!(
+        redacted.osv_proxy.as_ref().unwrap().password.as_deref(),
+        Some("********")
+    );
+    reopened.save_settings(redacted).await.unwrap();
+    assert_eq!(
+        reopened
+            .snapshot()
+            .await
+            .settings
+            .osv_proxy
+            .unwrap()
+            .password
+            .as_deref(),
+        Some("secret-proxy-password")
+    );
     assert_eq!(
         reopened.snapshot().await.settings.trusted_login_proxies,
         settings.trusted_login_proxies
@@ -4049,7 +4072,7 @@ async fn osv_checks_exact_versions_on_misses_and_blocks_before_download() {
         assert_eq!(std::fs::read_dir(h.app.dir.join("artifacts")).unwrap().count(), 0);
 
         h.upstream.respond("/v1/query", 502, &[], "{}");
-        assert_eq!(h.client.get(wheel).send().await.unwrap().status(), 503);
+        assert_eq!(h.client.get(wheel).send().await.unwrap().status(), 403);
         h.upstream.osv_queries.lock().unwrap().clear();
         h.upstream.respond(
             "/v1/query",
@@ -4076,6 +4099,196 @@ async fn osv_checks_exact_versions_on_misses_and_blocks_before_download() {
     }
     .with_subscriber(subscriber)
     .await;
+}
+
+#[tokio::test]
+async fn periodic_osv_scans_report_severity_and_evict_every_file_for_a_blocked_version() {
+    let mut h = Harness::new(false).await;
+    let mut settings = h.app.snapshot().await.settings;
+    settings.osv_scan_interval_seconds = 0;
+    h.app.save_settings(settings.clone()).await.unwrap();
+    let metadata = h.pypi().await;
+    let wheel = metadata["files"][0]["url"].as_str().unwrap();
+    let sidecar = format!("{wheel}.metadata");
+    for url in [wheel, &sidecar] {
+        assert_eq!(
+            h.client
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "fixture archive"
+        );
+    }
+    // Simulate files cached before the advisory inventory was installed.
+    sqlx::query("DELETE FROM osv_artifacts")
+        .execute(&h.app.db)
+        .await
+        .unwrap();
+    h.upstream.osv_queries.lock().unwrap().clear();
+    h.upstream.respond("/v1/query", 200, &[], r#"{"vulns":[
+        {"id":"GHSA-fixture","aliases":["CVE-2026-1234"],"severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}]},
+        {"id":"PYSEC-fixture","aliases":["CVE-2026-1234"],"database_specific":{"severity":"HIGH"}}
+    ]}"#);
+    h.tasks.push(tokio::spawn(speculum::osv::run_periodic_scans(
+        h.app.clone(),
+    )));
+    settings.osv_scan_interval_seconds = 1;
+    h.app.save_settings(settings).await.unwrap();
+    let version_id: i64 = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(id) = sqlx::query_scalar(
+                "SELECT id FROM osv_versions WHERE json_array_length(findings)=1",
+            )
+            .fetch_optional(&h.app.db)
+            .await
+            .unwrap()
+            {
+                break id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let queries = h.upstream.osv_queries.lock().unwrap();
+        assert!(!queries.is_empty());
+        assert!(queries.iter().all(|query| *query
+            == json!({
+                "package":{"ecosystem":"PyPI","name":"demo"},"version":"1.0.0"
+            })));
+    }
+    let (cookie, _) = h.login().await;
+    let list: Value = h
+        .client
+        .get(format!("{}/api/admin/packages", h.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item = &list["items"][0];
+    assert_eq!(item["security"]["counts"], json!([0, 0, 0, 0, 1]));
+    let package_url = format!(
+        "{}/api/admin/packages/{}",
+        h.base,
+        item["id"].as_str().unwrap()
+    );
+    let details: Value = h
+        .client
+        .get(&package_url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        details["security"]["versions"][0]["findings"][0]["id"],
+        "CVE-2026-1234"
+    );
+    assert_eq!(details["artifacts"].as_array().unwrap().len(), 2);
+
+    h.upstream
+        .respond("/v1/query", 200, &[], r#"{"vulns":[{"id":"MAL-2026-1"}]}"#);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let files: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM artifacts WHERE downloaded_at IS NOT NULL",
+            )
+            .fetch_one(&h.app.db)
+            .await
+            .unwrap();
+            if files == 0
+                && std::fs::read_dir(h.app.dir.join("artifacts"))
+                    .unwrap()
+                    .count()
+                    == 0
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    h.tasks.pop().unwrap().abort();
+    h.upstream.respond("/v1/query", 503, &[], "{}");
+    for url in [wheel, &sidecar] {
+        assert_eq!(h.client.get(url).send().await.unwrap().status(), 403);
+    }
+    assert_eq!(h.upstream.files.load(Ordering::SeqCst), 2);
+    let details: Value = h
+        .client
+        .get(&package_url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(details["security"]["blocked"], true);
+    assert_eq!(details["security"]["versions"][0]["malware"], "MAL-2026-1");
+
+    h.upstream.respond(
+        "/v1/query",
+        200,
+        &[],
+        r#"{"vulns":[{"id":"MAL-2026-1","withdrawn":"2026-01-01T00:00:00Z"}]}"#,
+    );
+    speculum::osv::scan_cached(&h.app).await.unwrap();
+    let malware: Option<String> = sqlx::query_scalar("SELECT malware FROM osv_versions WHERE id=?")
+        .bind(version_id)
+        .fetch_one(&h.app.db)
+        .await
+        .unwrap();
+    assert!(malware.is_none());
+    assert_eq!(h.client.get(wheel).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn dedicated_osv_proxy_routes_queries_without_proxying_artifact_downloads() {
+    let h = Harness::new(false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let requests = seen.clone();
+    let router = Router::new().fallback(move |request: Request| {
+        let requests = requests.clone();
+        async move {
+            assert_eq!(request.uri().host(), Some("osv-fixture.invalid"));
+            assert_eq!(request.uri().path(), "/v1/query");
+            assert_eq!(request.method(), "POST");
+            requests.fetch_add(1, Ordering::SeqCst);
+            axum::Json(json!({}))
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut settings = h.app.snapshot().await.settings;
+    settings.osv_proxy = Some(speculum::config::ProxySettings {
+        url: format!("http://{proxy}"),
+        username: None,
+        password: None,
+    });
+    h.app.runtime.write().await.osv_query_url =
+        "http://osv-fixture.invalid/v1/query".parse().unwrap();
+    h.app.save_settings(settings).await.unwrap();
+    let wheel = h.pypi().await;
+    let url = wheel["files"][0]["url"].as_str().unwrap();
+    assert_eq!(h.client.get(url).send().await.unwrap().status(), 200);
+    speculum::osv::scan_cached(&h.app).await.unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+    assert_eq!(h.upstream.files.load(Ordering::SeqCst), 1);
+    assert!(h.upstream.osv_queries.lock().unwrap().is_empty());
+    server.abort();
 }
 
 #[tokio::test]

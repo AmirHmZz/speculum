@@ -55,8 +55,15 @@ pub struct Settings {
     pub download_timeout_seconds: u64,
     pub download_concurrency: usize,
     pub cleanup_interval_seconds: u64,
+    #[serde(default = "default_osv_scan_interval")]
+    pub osv_scan_interval_seconds: u64,
+    #[serde(default)]
+    pub osv_proxy: Option<ProxySettings>,
     pub admin_session_lifetime_seconds: u64,
     pub user_session_lifetime_seconds: u64,
+}
+fn default_osv_scan_interval() -> u64 {
+    86_400
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -116,6 +123,8 @@ impl Default for Settings {
             download_timeout_seconds: 600,
             download_concurrency: 8,
             cleanup_interval_seconds: 60,
+            osv_scan_interval_seconds: default_osv_scan_interval(),
+            osv_proxy: None,
             admin_session_lifetime_seconds: 43200,
             user_session_lifetime_seconds: 43200,
         }
@@ -198,20 +207,28 @@ impl Settings {
                     ));
                 }
             }
-            if let Some(proxy) = &config.proxy {
-                let url = Url::parse(&proxy.url).map_err(|_| Error::bad("Invalid proxy URL"))?;
-                if !matches!(url.scheme(), "socks5" | "socks5h" | "http" | "https")
-                    || url.host_str().is_none()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                    || !url.path().is_empty() && url.path() != "/"
-                {
-                    return Err(Error::bad(
-                        "Use a proxy URL with credentials in the separate fields",
-                    ));
-                }
+        }
+        if self.osv_scan_interval_seconds > u32::MAX as u64 {
+            return Err(Error::bad("OSV scan interval must be 0–4294967295 seconds"));
+        }
+        for proxy in self
+            .registries
+            .values()
+            .filter_map(|config| config.proxy.as_ref())
+            .chain(self.osv_proxy.as_ref())
+        {
+            let url = Url::parse(&proxy.url).map_err(|_| Error::bad("Invalid proxy URL"))?;
+            if !matches!(url.scheme(), "socks5" | "socks5h" | "http" | "https")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !url.path().is_empty() && url.path() != "/"
+            {
+                return Err(Error::bad(
+                    "Use a proxy URL with credentials in the separate fields",
+                ));
             }
         }
         Ok(())
@@ -224,6 +241,11 @@ impl Settings {
             {
                 proxy.password = Some("********".into());
             }
+        }
+        if let Some(proxy) = &mut settings.osv_proxy
+            && proxy.password.is_some()
+        {
+            proxy.password = Some("********".into());
         }
         settings
     }
@@ -241,35 +263,40 @@ pub fn clients(settings: &Settings) -> Result<BTreeMap<String, Client>> {
     settings
         .registries
         .iter()
-        .map(|(kind, config)| {
-            let mut builder = Client::builder()
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(settings.connect_timeout_seconds))
-                .timeout(Duration::from_secs(settings.download_timeout_seconds))
-                .user_agent(concat!("Speculum/", env!("CARGO_PKG_VERSION")))
-                .redirect(reqwest::redirect::Policy::none());
-            if let Some(proxy) = &config.proxy {
-                let mut url =
-                    Url::parse(&proxy.url).map_err(|_| Error::bad("Invalid proxy URL"))?;
-                if let Some(username) = &proxy.username {
-                    url.set_username(username)
-                        .map_err(|_| Error::bad("Invalid proxy username"))?;
-                }
-                if let Some(password) = &proxy.password {
-                    url.set_password(Some(password))
-                        .map_err(|_| Error::bad("Invalid proxy password"))?;
-                }
-                builder = builder.proxy(
-                    reqwest::Proxy::all(url)
-                        .map_err(|_| Error::bad("Invalid proxy configuration"))?,
-                );
-            }
-            Ok((
-                kind.clone(),
-                builder
-                    .build()
-                    .map_err(|_| Error::bad("Unable to construct upstream client"))?,
-            ))
-        })
+        .map(|(kind, config)| Ok((kind.clone(), client(settings, config.proxy.as_ref())?)))
         .collect()
+}
+
+pub(crate) fn osv_client(settings: &Settings) -> Result<Option<Client>> {
+    settings
+        .osv_proxy
+        .as_ref()
+        .map(|proxy| client(settings, Some(proxy)))
+        .transpose()
+}
+
+fn client(settings: &Settings, proxy: Option<&ProxySettings>) -> Result<Client> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(settings.connect_timeout_seconds))
+        .timeout(Duration::from_secs(settings.download_timeout_seconds))
+        .user_agent(concat!("Speculum/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy) = proxy {
+        let mut url = Url::parse(&proxy.url).map_err(|_| Error::bad("Invalid proxy URL"))?;
+        if let Some(username) = &proxy.username {
+            url.set_username(username)
+                .map_err(|_| Error::bad("Invalid proxy username"))?;
+        }
+        if let Some(password) = &proxy.password {
+            url.set_password(Some(password))
+                .map_err(|_| Error::bad("Invalid proxy password"))?;
+        }
+        builder = builder.proxy(
+            reqwest::Proxy::all(url).map_err(|_| Error::bad("Invalid proxy configuration"))?,
+        );
+    }
+    builder
+        .build()
+        .map_err(|_| Error::bad("Unable to construct upstream client"))
 }

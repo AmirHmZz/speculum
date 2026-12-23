@@ -5,7 +5,7 @@ pub mod cache;
 pub mod config;
 pub mod db;
 pub mod error;
-mod osv;
+pub mod osv;
 pub mod registries;
 pub mod stats;
 pub mod user;
